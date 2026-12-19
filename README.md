@@ -7,19 +7,8 @@ It is a cross-platform alternative to Wilfred Bos's excellent [SID Known](https:
 It comes in two forms that share the same matching code: a small **command line tool** (`sidfind`) and a
 **desktop app** (`sidfind-gui`) for those who prefer not to use a terminal.
 
-## Motivation for this project
-
-SID Known by Wilfred Bos is excellent, but it is available for Windows only and is closed source.
-
-Apple is phasing out Rosetta 2, so I will most likely not be able to run SID Known through Wine on my Mac
-for much longer. I did not want to set up a virtual machine just to use it, so I gave AI a try and vibe coded
-this program for my personal use.
-
-## Important note
-
-**Vibe coded.** It comes with **no warranty of any kind**, and everyone uses it at their own risk.
+It comes with **no warranty of any kind**, and everyone uses it at their own risk.
 See [Disclaimer](#disclaimer) and [License](#license).
-SID Known is quite more sophisticated than this little project - so if you're on Windows, stick to SID Known instead.
 
 ## Download
 
@@ -36,7 +25,7 @@ Prebuilt binaries are attached to each [release](../../releases) (no Rust needed
 Each archive contains the command line tool `sidfind`, this README and the license. Apart from the Intel Mac archive,
 it also contains the desktop app `sidfind-gui` (on macOS as `SidFind.app`, which you can drag into Applications).
 The Intel Mac archive has the command line tool only: the desktop app is not built for Intel Macs. Use the
-command line tool there, or build the app yourself (see [Building](#building)).
+command line tool there, or build the app yourself (see [Building](docs/building.md)).
 
 `SHA256SUMS.txt` lets you verify the downloads. `sidfind` is a command line tool: unpack it and run it from a
 terminal (see [Usage](#usage)). `sidfind-gui` starts from the file manager or a terminal.
@@ -60,7 +49,8 @@ SmartScreen. Or build it yourself, as described below.
 ## Usage
 
 You need a copy of HVSC (the folder that contains `DEMOS`, `GAMES` and `MUSICIANS`). Download it from
-<https://hvsc.c64.org/downloads>. You need it for every scan, with the desktop app and the command line tool alike.
+<https://hvsc.c64.org/downloads>, or let SidFind fetch and update it for you (see
+[Updating HVSC](#updating-hvsc)). You need it for every scan, with the desktop app and the command line tool alike.
 
 ### The desktop app
 
@@ -68,7 +58,7 @@ Start `sidfind-gui` (no installation needed).
 
 ![The desktop app on macOS, dark theme, after a scan](docs/screenshots/main-window.png)
 
-1. **First run:** the Settings window opens. Choose your **HVSC folder** (it has a link to the download page).
+1. **First run:** the Settings window opens. Choose your **HVSC folder**, or click **Update HVSC** to download it.
    Settings are saved and remembered the next time. You can open them again with the gear icon.
 2. **Choose the file to examine:** click **Browse**, or drag a `.prg` or `.vsf` file onto the window. The trash icon
    clears it.
@@ -131,6 +121,33 @@ back. Rebuild it after you update HVSC: the index is a snapshot and does not not
 - **Compatibility:** an index written by a different version of SidFind may be rejected. SidFind then says so and asks
   you to build it again.
 
+### Updating HVSC
+
+SidFind can download the latest HVSC release into your HVSC folder, or replace an old copy with it: **Update HVSC** in
+the desktop app's Settings, or on the command line:
+
+```sh
+sidfind --sync --hvsc ~/C64Music          # download the latest release (about 80 MB)
+sidfind --sync --check --hvsc ~/C64Music  # only compare the local and the latest release
+```
+
+SidFind downloads the full `HVSC_<n>-all-of-them.7z` archive (7z, smaller than the RAR one, and it unpacks the same way on
+every platform), checks every SID file against the release's own `Songlengths.md5` and then replaces the folder. A failed
+or cancelled update leaves the old folder untouched. The folder must be empty, missing or already an HVSC. The archives
+come from the mirror <https://hvsc.brona.dk/HVSC/> (override with `--mirror <URL>` or `SIDFIND_HVSC_MIRROR`). Rebuild
+your index afterwards.
+
+The check detects a corrupt or incomplete download. It cannot detect a mirror that serves a consistent but forged
+collection: HVSC publishes no signatures or checksums, and the manifest comes from the same archive.
+
+The small `HVSC_Update_<n>.7z` scripts are not used: applying them was slower than the full download on a fast
+connection and needs a copy of the whole collection.
+
+> **Note:** after every sync SidFind rebuilds `DOCUMENTS/Songlengths.txt`, the old-format song lengths that some players
+> need, from `Songlengths.md5` (the conversion is a port of HVSC's `ConvertMd5ToSldbTxt.py`, which produces the same file).
+
+The result matches a full download.
+
 ### Environment variables
 
 Instead of the options you can set `SIDFIND_HVSC` (HVSC folder) or `SIDFIND_INDEX` (index file) once:
@@ -150,6 +167,9 @@ command line always overrides the environment.
 | `--hvsc <DIR>` | `$SIDFIND_HVSC` | HVSC root folder (option 1) |
 | `--index <FILE>` | `$SIDFIND_INDEX` | Use a precomputed index (option 2) |
 | `--build-index <FILE>` | | Build an index from `--hvsc` and exit |
+| `--sync` | | Download the latest HVSC into `--hvsc`, or update it there (see [Updating HVSC](#updating-hvsc)) |
+| `--check` | | With `--sync`: only compare the local and the latest release |
+| `--mirror <URL>` | `$SIDFIND_HVSC_MIRROR` | With `--sync`: where the archives are |
 | `--sampling <N>` | 40 | With `--build-index`: how sparse the sample is (smaller = bigger and more accurate) |
 | `--cycles <N>` | 50000000 | CPU cycles to emulate so a packed PRG can unpack itself (about 50 s of C64 time). `0` skips emulation and matches the file as it is. Not used for snapshots. |
 | `--window <N>` | 12 | Match window in bytes. Smaller finds more modified tunes, with more false positives. An index keeps the value it was built with. |
@@ -172,73 +192,9 @@ Always check a match manually, as with SID Known.
 
 ## Building
 
-SidFind is written in Rust. The command line tool and the matching code (`sidfind-core`) have no dependencies besides
-the standard library and build the same way on every platform. The desktop app uses
-[wxDragon](https://github.com/AllenDang/wxDragon) (wxWidgets for Rust) for native windows, which needs a C++ toolchain
-and CMake and builds wxWidgets on the first build. For that reason a plain `cargo build` builds the command line tool
-only. You need Rust 1.85 or newer (the project uses the 2024 edition).
-
-### 1. Install Rust
-
-All platforms: install `rustup` from <https://rustup.rs>, then check with `rustc --version`.
-
-| OS | Extra requirements |
-|---|---|
-| **macOS** | Command line tools: `xcode-select --install` |
-| **Linux** | A C linker, e.g. `sudo apt install build-essential` (Debian/Ubuntu), `sudo dnf install gcc` (Fedora) or `sudo pacman -S base-devel` (Arch) |
-| **Windows** | rustup asks you to install the Visual Studio C++ Build Tools (the "Desktop development with C++" workload). Alternatively use the `x86_64-pc-windows-gnu` toolchain with MinGW. |
-
-### 2. Build
-
-```sh
-git clone <this repository>
-cd sidfind
-cargo build --release
-```
-
-The binary is written to:
-
-| OS | Path |
-|---|---|
-| macOS, Linux | `target/release/sidfind` |
-| Windows | `target\release\sidfind.exe` |
-
-Copy it anywhere on your `PATH`, or run `cargo install --path crates/sidfind-cli` to install it into `~/.cargo/bin`
-(`%USERPROFILE%\.cargo\bin` on Windows).
-
-### 3. Build the desktop app (optional)
-
-In addition to Rust you need CMake and a C++ toolchain:
-
-| OS | Extra requirements |
-|---|---|
-| **macOS** | Command line tools (as above) and CMake, e.g. `brew install cmake` |
-| **Linux** | GTK 3 development files and CMake, e.g. `sudo apt install build-essential cmake pkg-config libgtk-3-dev` (more packages may be needed on your distribution) |
-| **Windows** | The Visual Studio C++ Build Tools (as above, with the Windows SDK) and CMake |
-
-```sh
-cargo build --release -p sidfind-gui
-```
-
-The first build takes a few minutes because it compiles wxWidgets; later builds are fast. The program is written to
-`target/release/sidfind-gui` (`target\release\sidfind-gui.exe` on Windows). It has been tried by the author on macOS
-and checked in CI on Windows and Linux (the Linux build is new and has seen the least use).
-
-### Building for another OS
-
-The simplest way is to run the steps above on that OS. Cross-compiling works too, but needs a linker for the target
-platform, which is the fiddly part:
-
-```sh
-rustup target add x86_64-pc-windows-gnu      # example: Windows from Linux/macOS (needs mingw-w64)
-cargo build --release --target x86_64-pc-windows-gnu
-```
-
-The `cross` tool (<https://github.com/cross-rs/cross>) or a CI matrix on GitHub Actions
-(`ubuntu-latest`, `macos-15`, `windows-latest`) are alternatives that avoid installing linkers yourself.
-
-> Note: the unit tests run automatically on Linux, macOS and Windows (see `.github/workflows/`). The author develops and
-> tries SidFind on real HVSC data on macOS only, so Linux and Windows have had less hands-on use.
+SidFind is written in Rust (1.85 or newer). `cargo build --release` builds the command line tool; the desktop app
+needs CMake and a C++ toolchain as well. See [docs/building.md](docs/building.md) for full instructions for every
+platform.
 
 ## How it works
 
@@ -278,6 +234,10 @@ RAM of a machine that has run, so the demo is unpacked. That RAM is used as it i
 
 ## Changelog
 
+### Unreleased
+
+- New: update HVSC from within SidFind (`--sync`, and **Update HVSC** in the app's Settings).
+
 ### 0.2.0 (2026-11-27)
 
 - New desktop app, `sidfind-gui`, with native windows on macOS, Windows and Linux: drag and drop a PRG or VICE
@@ -315,21 +275,6 @@ RAM of a machine that has run, so the demo is unpacked. That RAM is used as it i
 ### 0.1.2
 
 - initial release.
-
-## Releasing (maintainers)
-
-Binaries are built by GitHub Actions (`.github/workflows/`). The CI workflow builds and tests on Linux, macOS and
-Windows for every push and pull request. To publish a release, bump `version` in `Cargo.toml`, commit, then push a
-matching tag:
-
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-The release workflow tests and builds all platforms and creates the GitHub release with the archives and
-`SHA256SUMS.txt`. It refuses to publish if the tag does not match the version in `Cargo.toml` (`v0.1.0` or `v0.1.0-rc1` for version 0.1.0). A tag with a suffix, such as
-`v0.1.0-rc1`, is published as a pre-release.
 
 ## Disclaimer
 

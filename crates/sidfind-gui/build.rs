@@ -34,7 +34,13 @@ fn main() {
     println!("cargo:rerun-if-changed=../../.git/refs/heads");
     println!("cargo:rustc-env=SIDFIND_GIT_HASH={}", git_hash());
     // the date and time of the commit HEAD, in local time, e.g. "2026-11-27 21:43"
-    let committed = git(&["log", "-1", "--date=format-local:%Y-%m-%d %H:%M", "--format=%cd"]).unwrap_or_else(|| "unknown".to_string());
+    let committed = git(&[
+        "log",
+        "-1",
+        "--date=format-local:%Y-%m-%d %H:%M",
+        "--format=%cd",
+    ])
+    .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=SIDFIND_BUILD_TIME={committed}");
     println!("cargo:rerun-if-changed=../../assets/icons/sidfind.ico");
     // the target, not the host: this also holds when cross-compiling

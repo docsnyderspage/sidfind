@@ -15,7 +15,11 @@ pub fn payload(file: &[u8]) -> Option<&[u8]> {
     let data_offset = u16::from_be_bytes([file[6], file[7]]) as usize;
     let header_load = u16::from_be_bytes([file[8], file[9]]);
     let body = file.get(data_offset.max(MIN_HEADER)..)?;
-    if header_load == 0 { split_prg(body).map(|(_, data)| data) } else { Some(body) }
+    if header_load == 0 {
+        split_prg(body).map(|(_, data)| data)
+    } else {
+        Some(body)
+    }
 }
 
 /// Splits a PRG into its load address and data.

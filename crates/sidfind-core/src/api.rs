@@ -6,12 +6,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use crate::index::{Stored, Tune};
-use crate::scan::{count_kinds, fingerprints, Hit, Index, Params};
+use crate::scan::{Hit, Index, Params, count_kinds, fingerprints};
 use crate::{cpu, sid, vsf};
 
 /// Default sampling width of an index: about 170 MB for HVSC, and the widest that still
@@ -36,11 +36,11 @@ pub struct Control<'a> {
 }
 
 impl Control<'_> {
-    fn cancelled(&self) -> bool {
+    pub fn cancelled(&self) -> bool {
         self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
-    fn say(&self, message: impl FnOnce() -> String) {
+    pub(crate) fn say(&self, message: impl FnOnce() -> String) {
         if let Some(notice) = self.notice {
             notice(&message());
         }
@@ -62,7 +62,12 @@ pub struct ScanSettings {
 
 impl Default for ScanSettings {
     fn default() -> Self {
-        ScanSettings { window: None, top: 3, min_score: 10.0, cycles: 50_000_000 }
+        ScanSettings {
+            window: None,
+            top: 3,
+            min_score: 10.0,
+            cycles: 50_000_000,
+        }
     }
 }
 
@@ -104,12 +109,17 @@ pub struct IndexSummary {
 }
 
 fn find_sids(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
             find_sids(&path, out);
-        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sid")) {
+        } else if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sid"))
+        {
             out.push(path);
         }
     }
@@ -128,7 +138,11 @@ pub fn list_sids(hvsc: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// Runs `work(file number)` for every file on all cores, reporting progress and honouring
 /// cancellation.
-fn for_each_parallel(count: usize, ctl: &Control, work: impl Fn(usize) + Sync) -> Result<(), String> {
+fn for_each_parallel(
+    count: usize,
+    ctl: &Control,
+    work: impl Fn(usize) + Sync,
+) -> Result<(), String> {
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let workers = thread::available_parallelism().map_or(4, |n| n.get());
@@ -152,13 +166,20 @@ fn for_each_parallel(count: usize, ctl: &Control, work: impl Fn(usize) + Sync) -
             });
         }
     });
-    if ctl.cancelled() { Err(CANCELLED.into()) } else { Ok(()) }
+    if ctl.cancelled() {
+        Err(CANCELLED.into())
+    } else {
+        Ok(())
+    }
 }
 
 /// The path of a tune as printed and stored: relative to the HVSC root, '/' separated.
 fn tune_name(hvsc: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(hvsc).unwrap_or(path);
-    rel.to_string_lossy().replace('\\', "/").trim_start_matches('/').to_string()
+    rel.to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_string()
 }
 
 struct Candidate {
@@ -179,19 +200,35 @@ pub fn identify(
     // Where the tunes come from decides the matching parameters: an index has its own.
     let (hvsc, stored) = match source {
         Source::Index(path) => {
-            let file = fs::File::open(path).map_err(|e| format!("cannot open index {}: {e}", path.display()))?;
-            let stored = Stored::read(file).map_err(|e| format!("{}: {e}; build it again with --build-index", path.display()))?;
+            let file = fs::File::open(path)
+                .map_err(|e| format!("cannot open index {}: {e}", path.display()))?;
+            let stored = Stored::read(file).map_err(|e| {
+                format!("{}: {e}; build it again with --build-index", path.display())
+            })?;
             if settings.window.is_some_and(|w| w != stored.params.window) {
-                return Err(format!("the index was built with --window {}", stored.params.window));
+                return Err(format!(
+                    "the index was built with --window {}",
+                    stored.params.window
+                ));
             }
-            ctl.say(|| format!("using index {} ({} tunes)", path.display(), stored.tunes.len()));
+            ctl.say(|| {
+                format!(
+                    "using index {} ({} tunes)",
+                    path.display(),
+                    stored.tunes.len()
+                )
+            });
             (None, Some(stored))
         }
         Source::Hvsc(dir) => (Some(dir), None),
     };
-    let params = stored
-        .as_ref()
-        .map_or(Params { window: settings.window.unwrap_or(DEFAULT_WINDOW), sampling: 1 }, |s| s.params);
+    let params = stored.as_ref().map_or(
+        Params {
+            window: settings.window.unwrap_or(DEFAULT_WINDOW),
+            sampling: 1,
+        },
+        |s| s.params,
+    );
 
     let mut index = Index::new(params);
     let mut notes = Vec::new();
@@ -203,7 +240,8 @@ pub fn identify(
             let ram = vsf::ram(&data).map_err(|e| format!("{}: {e}", path.display()))?;
             (vec![ram], "VICE snapshot, not emulated".to_string())
         } else {
-            let (load, body) = sid::split_prg(&data).ok_or(format!("{} is too short to be a PRG", path.display()))?;
+            let (load, body) = sid::split_prg(&data)
+                .ok_or(format!("{} is too short to be a PRG", path.display()))?;
             let mut sources = vec![body];
             let mut emulation = "not emulated".to_string();
             run = (settings.cycles > 0).then(|| cpu::run_prg(load, body, settings.cycles));
@@ -220,7 +258,11 @@ pub fn identify(
     if let Some(stored) = &stored {
         for (tune, hit) in index.scan_stored(stored) {
             let t = &stored.tunes[tune as usize];
-            found[hit.query as usize].push(Candidate { name: t.path.clone(), totals: t.counts.map(|c| c as usize), hit });
+            found[hit.query as usize].push(Candidate {
+                name: t.path.clone(),
+                totals: t.counts.map(|c| c as usize),
+                hit,
+            });
         }
     } else if let Some(hvsc) = hvsc {
         let sids = list_sids(hvsc)?;
@@ -228,11 +270,17 @@ pub fn identify(
         let found_shared = Mutex::new(&mut found);
         for_each_parallel(sids.len(), ctl, |i| {
             let Ok(file) = fs::read(&sids[i]) else { return };
-            let Some(payload) = sid::payload(&file) else { return };
+            let Some(payload) = sid::payload(&file) else {
+                return;
+            };
             let tune = fingerprints(payload, params);
             for hit in index.scan(&tune) {
                 let query = hit.query as usize;
-                let cand = Candidate { name: tune_name(hvsc, &sids[i]), totals: count_kinds(&tune), hit };
+                let cand = Candidate {
+                    name: tune_name(hvsc, &sids[i]),
+                    totals: count_kinds(&tune),
+                    hit,
+                };
                 found_shared.lock().unwrap()[query].push(cand);
             }
         })?;
@@ -270,30 +318,55 @@ fn rank(cands: &[Candidate], params: Params, settings: &ScanSettings) -> Vec<Mat
     // addresses) rightly do not match.
     let share = |c: &Candidate| {
         let found = count_kinds(&c.hit.windows);
-        (0..2).filter(|&k| c.totals[k] > 0).map(|k| found[k] as f64 / c.totals[k] as f64).fold(0.0, f64::max)
+        (0..2)
+            .filter(|&k| c.totals[k] > 0)
+            .map(|k| found[k] as f64 / c.totals[k] as f64)
+            .fold(0.0, f64::max)
     };
     let mut scored: Vec<Match> = cands
         .iter()
         .map(|c| {
-            let rarity: f64 = c.hit.windows.iter().map(|w| 1.0 / (freq[w] as f64).powi(2)).sum();
-            Match { name: c.name.clone(), share: share(c), score: rarity * params.scale() * share(c) }
+            let rarity: f64 = c
+                .hit
+                .windows
+                .iter()
+                .map(|w| 1.0 / (freq[w] as f64).powi(2))
+                .sum();
+            Match {
+                name: c.name.clone(),
+                share: share(c),
+                score: rarity * params.scale() * share(c),
+            }
         })
         .collect();
     scored.retain(|m| m.score >= settings.min_score);
-    scored.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+    scored.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     scored.truncate(settings.top);
     scored
 }
 
 /// Builds an index of the HVSC at `hvsc` and writes it to `out`. The file is written next to
 /// the target and renamed, so a failed or cancelled build never leaves a broken index.
-pub fn build_index(hvsc: &Path, out: &Path, params: Params, ctl: &Control) -> Result<IndexSummary, String> {
+pub fn build_index(
+    hvsc: &Path,
+    out: &Path,
+    params: Params,
+    ctl: &Control,
+) -> Result<IndexSummary, String> {
     let files = list_sids(hvsc)?;
     ctl.say(|| format!("indexing {} SID files...", files.len()));
     let results: Mutex<Vec<Option<(String, Vec<u64>)>>> = Mutex::new(vec![None; files.len()]);
     for_each_parallel(files.len(), ctl, |i| {
-        let Ok(file) = fs::read(&files[i]) else { return };
-        let Some(payload) = sid::payload(&file) else { return };
+        let Ok(file) = fs::read(&files[i]) else {
+            return;
+        };
+        let Some(payload) = sid::payload(&file) else {
+            return;
+        };
         let fps = fingerprints(payload, params);
         results.lock().unwrap()[i] = Some((tune_name(hvsc, &files[i]), fps));
     })?;
@@ -301,7 +374,10 @@ pub fn build_index(hvsc: &Path, out: &Path, params: Params, ctl: &Control) -> Re
     let mut pairs = Vec::new();
     for (name, fps) in results.into_inner().unwrap().into_iter().flatten() {
         let no = tunes.len() as u32;
-        tunes.push(Tune { path: name, counts: count_kinds(&fps).map(|c| c as u32) });
+        tunes.push(Tune {
+            path: name,
+            counts: count_kinds(&fps).map(|c| c as u32),
+        });
         pairs.extend(fps.into_iter().map(|fp| (no, fp)));
     }
     if tunes.len() > Stored::MAX_TUNES {
@@ -355,7 +431,8 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(tag: &str) -> TempDir {
-            let dir = std::env::temp_dir().join(format!("sidfind-test-{}-{tag}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("sidfind-test-{}-{tag}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             TempDir(dir)
@@ -373,7 +450,11 @@ mod tests {
         for (i, seed) in [1u32, 2, 3].iter().enumerate() {
             let sub = dir.0.join(format!("MUSICIANS/{i}"));
             fs::create_dir_all(&sub).unwrap();
-            fs::write(sub.join(format!("tune{i}.sid")), fake_sid(&noise(3000, *seed))).unwrap();
+            fs::write(
+                sub.join(format!("tune{i}.sid")),
+                fake_sid(&noise(3000, *seed)),
+            )
+            .unwrap();
         }
         let mut prg = vec![0x00, 0x10];
         prg.extend(noise(3000, 2));
@@ -383,14 +464,28 @@ mod tests {
     }
 
     fn settings() -> ScanSettings {
-        ScanSettings { cycles: 0, min_score: 1.0, ..ScanSettings::default() }
+        ScanSettings {
+            cycles: 0,
+            min_score: 1.0,
+            ..ScanSettings::default()
+        }
     }
 
     fn candidate(name: &str, totals: [usize; 2], windows: &[u64]) -> Candidate {
-        Candidate { name: name.into(), totals, hit: Hit { query: 0, windows: windows.to_vec() } }
+        Candidate {
+            name: name.into(),
+            totals,
+            hit: Hit {
+                query: 0,
+                windows: windows.to_vec(),
+            },
+        }
     }
 
-    const EXACT: Params = Params { window: 12, sampling: 1 };
+    const EXACT: Params = Params {
+        window: 12,
+        sampling: 1,
+    };
 
     #[test]
     fn rank_prefers_unique_windows_and_full_share() {
@@ -401,9 +496,16 @@ mod tests {
             candidate("a", [4, 0], &[2, 4, 6, 8]),
             candidate("c", [10, 0], &[10, 12]),
         ];
-        let cfg = ScanSettings { min_score: 0.0, top: 10, ..ScanSettings::default() };
+        let cfg = ScanSettings {
+            min_score: 0.0,
+            top: 10,
+            ..ScanSettings::default()
+        };
         let ranked = rank(&cands, EXACT, &cfg);
-        assert_eq!(ranked.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!(
+            ranked.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
         assert_eq!(ranked[0].share, 1.0);
         assert_eq!(ranked[0].score, 4.0);
         assert!((ranked[1].share - 0.2).abs() < 1e-12);
@@ -414,10 +516,20 @@ mod tests {
 
     #[test]
     fn rank_applies_min_score_and_top() {
-        let cands = [candidate("a", [4, 0], &[2, 4, 6, 8]), candidate("b", [4, 0], &[10, 12])];
-        let strict = ScanSettings { min_score: 3.0, ..ScanSettings::default() };
+        let cands = [
+            candidate("a", [4, 0], &[2, 4, 6, 8]),
+            candidate("b", [4, 0], &[10, 12]),
+        ];
+        let strict = ScanSettings {
+            min_score: 3.0,
+            ..ScanSettings::default()
+        };
         assert_eq!(rank(&cands, EXACT, &strict).len(), 1);
-        let one = ScanSettings { min_score: 0.0, top: 1, ..ScanSettings::default() };
+        let one = ScanSettings {
+            min_score: 0.0,
+            top: 1,
+            ..ScanSettings::default()
+        };
         assert_eq!(rank(&cands, EXACT, &one).len(), 1);
         assert!(rank(&[], EXACT, &one).is_empty());
     }
@@ -425,7 +537,13 @@ mod tests {
     #[test]
     fn identify_on_the_fly_finds_the_tune() {
         let (dir, prg) = fixture("fly");
-        let found = identify(&[prg.clone()], &Source::Hvsc(dir.0.clone()), &settings(), &Control::default()).unwrap();
+        let found = identify(
+            &[prg.clone()],
+            &Source::Hvsc(dir.0.clone()),
+            &settings(),
+            &Control::default(),
+        )
+        .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, prg);
         assert_eq!(found[0].emulation, "not emulated");
@@ -442,8 +560,17 @@ mod tests {
         let summary = build_index(&dir.0, &idx, EXACT, &Control::default()).unwrap();
         assert_eq!(summary.tunes, 3);
         assert!(summary.bytes > 0 && summary.fingerprints > 0);
-        assert!(!dir.0.join("hvsc.idx.tmp").exists(), "temporary file must be renamed away");
-        let found = identify(&[prg], &Source::Index(idx), &settings(), &Control::default()).unwrap();
+        assert!(
+            !dir.0.join("hvsc.idx.tmp").exists(),
+            "temporary file must be renamed away"
+        );
+        let found = identify(
+            &[prg],
+            &Source::Index(idx),
+            &settings(),
+            &Control::default(),
+        )
+        .unwrap();
         assert_eq!(found[0].matches[0].name, "MUSICIANS/1/tune1.sid");
         assert!(found[0].matches[0].share > 0.99);
     }
@@ -455,7 +582,13 @@ mod tests {
         let mut prg = vec![0x00, 0x10];
         prg.extend(noise(3000, 99));
         fs::write(&other, prg).unwrap();
-        let found = identify(&[other], &Source::Hvsc(dir.0.clone()), &settings(), &Control::default()).unwrap();
+        let found = identify(
+            &[other],
+            &Source::Hvsc(dir.0.clone()),
+            &settings(),
+            &Control::default(),
+        )
+        .unwrap();
         assert!(found[0].matches.is_empty());
         assert!(found[0].windows > 0);
     }
@@ -465,16 +598,33 @@ mod tests {
         let (dir, prg) = fixture("err");
         let s = settings();
         let none = Control::default();
-        let missing = identify(&[dir.0.join("nope.prg")], &Source::Hvsc(dir.0.clone()), &s, &none);
+        let missing = identify(
+            &[dir.0.join("nope.prg")],
+            &Source::Hvsc(dir.0.clone()),
+            &s,
+            &none,
+        );
         assert!(missing.unwrap_err().starts_with("cannot read"));
         let short = dir.0.join("short.prg");
         fs::write(&short, [1u8]).unwrap();
-        assert!(identify(&[short], &Source::Hvsc(dir.0.clone()), &s, &none).unwrap_err().contains("too short"));
+        assert!(
+            identify(&[short], &Source::Hvsc(dir.0.clone()), &s, &none)
+                .unwrap_err()
+                .contains("too short")
+        );
         let empty = TempDir::new("empty");
-        assert!(identify(&[prg.clone()], &Source::Hvsc(empty.0.clone()), &s, &none).unwrap_err().contains("no .sid files"));
+        assert!(
+            identify(&[prg.clone()], &Source::Hvsc(empty.0.clone()), &s, &none)
+                .unwrap_err()
+                .contains("no .sid files")
+        );
         let bad_index = dir.0.join("bad.idx");
         fs::write(&bad_index, b"garbage").unwrap();
-        assert!(identify(&[prg], &Source::Index(bad_index), &s, &none).unwrap_err().contains("build it again"));
+        assert!(
+            identify(&[prg], &Source::Index(bad_index), &s, &none)
+                .unwrap_err()
+                .contains("build it again")
+        );
     }
 
     #[test]
@@ -482,7 +632,10 @@ mod tests {
         let (dir, prg) = fixture("win");
         let idx = dir.0.join("hvsc.idx");
         build_index(&dir.0, &idx, EXACT, &Control::default()).unwrap();
-        let s = ScanSettings { window: Some(8), ..settings() };
+        let s = ScanSettings {
+            window: Some(8),
+            ..settings()
+        };
         let err = identify(&[prg], &Source::Index(idx), &s, &Control::default()).unwrap_err();
         assert!(err.contains("--window 12"), "{err}");
     }
@@ -500,15 +653,31 @@ mod tests {
             total.store(of, Ordering::Relaxed);
         };
         let notice = |m: &str| notes.lock().unwrap().push(m.to_string());
-        let ctl = Control { progress: Some(&progress), notice: Some(&notice), cancel: None };
+        let ctl = Control {
+            progress: Some(&progress),
+            notice: Some(&notice),
+            cancel: None,
+        };
         build_index(&dir.0, &idx, EXACT, &ctl).unwrap();
-        assert_eq!((last.load(Ordering::Relaxed), total.load(Ordering::Relaxed)), (3, 3));
+        assert_eq!(
+            (last.load(Ordering::Relaxed), total.load(Ordering::Relaxed)),
+            (3, 3)
+        );
         assert_eq!(notes.into_inner().unwrap(), ["indexing 3 SID files..."]);
 
         let cancel = AtomicBool::new(true);
-        let ctl = Control { cancel: Some(&cancel), ..Control::default() };
+        let ctl = Control {
+            cancel: Some(&cancel),
+            ..Control::default()
+        };
         let out = dir.0.join("cancelled.idx");
-        assert_eq!(build_index(&dir.0, &out, EXACT, &ctl).err().as_deref(), Some(CANCELLED));
-        assert!(!out.exists() && !dir.0.join("cancelled.idx.tmp").exists(), "a cancelled build writes nothing");
+        assert_eq!(
+            build_index(&dir.0, &out, EXACT, &ctl).err().as_deref(),
+            Some(CANCELLED)
+        );
+        assert!(
+            !out.exists() && !dir.0.join("cancelled.idx.tmp").exists(),
+            "a cancelled build writes nothing"
+        );
     }
 }

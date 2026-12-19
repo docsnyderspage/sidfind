@@ -732,7 +732,7 @@ impl Ui {
                     self.results.show_found(first, width);
                 }
             }
-            Ok(Outcome::Built { .. }) => {} // index builds run in the settings window
+            Ok(Outcome::Built { .. } | Outcome::Synced(_) | Outcome::Planned(_)) => {} // index builds and updates run in the settings window
             Err(e) if e == CANCELLED => self.results.show_message("Cancelled", "", width),
             Err(e) => {
                 let dialog = MessageDialog::builder(&self.frame, &e, TITLE)

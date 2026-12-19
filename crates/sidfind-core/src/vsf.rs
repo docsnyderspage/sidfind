@@ -24,10 +24,15 @@ pub fn ram(file: &[u8]) -> Result<&[u8], String> {
     if !is_vsf(file) {
         return Err("not a VICE snapshot".into());
     }
-    let machine = file.get(MAGIC.len() + 2..FIXED_HEADER).ok_or("the snapshot is truncated")?;
+    let machine = file
+        .get(MAGIC.len() + 2..FIXED_HEADER)
+        .ok_or("the snapshot is truncated")?;
     let machine = machine.split(|&b| b == 0).next().unwrap_or(&[]);
     if !machine.starts_with(b"C64") {
-        return Err(format!("only C64 snapshots are supported, this one is from {}", String::from_utf8_lossy(machine)));
+        return Err(format!(
+            "only C64 snapshots are supported, this one is from {}",
+            String::from_utf8_lossy(machine)
+        ));
     }
 
     let mut pos = FIXED_HEADER;
@@ -92,7 +97,14 @@ mod tests {
     #[test]
     fn finds_the_ram_after_other_modules() {
         let ram_image = ramfill();
-        let f = fake_vsf("C64SC", true, &[module("MAINCPU", &[0; 40]), module("C64MEM", &mem_payload(&ram_image))]);
+        let f = fake_vsf(
+            "C64SC",
+            true,
+            &[
+                module("MAINCPU", &[0; 40]),
+                module("C64MEM", &mem_payload(&ram_image)),
+            ],
+        );
         assert_eq!(ram(&f).unwrap(), &ram_image[..]);
     }
 

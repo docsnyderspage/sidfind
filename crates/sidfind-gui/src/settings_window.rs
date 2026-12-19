@@ -6,15 +6,14 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use sidfind_core::api::CANCELLED;
+use sidfind_core::sync;
 use wxdragon::prelude::*;
 
 use crate::job::{Job, Outcome};
 use crate::prefs::Prefs;
-use crate::widgets::{Bar, GAP, PAD, PathSetting, TITLE, grow, headline, hyperlink};
+use crate::widgets::{Bar, GAP, PAD, PathSetting, TITLE, grow, headline};
 
 const TICK_MS: i32 = 100;
-/// Where to get the HVSC collection.
-const HVSC_DOWNLOAD_URL: &str = "https://hvsc.c64.org/downloads";
 const WIDTH: i32 = 520;
 /// Space between the sections (HVSC folder, index file, building) and before the footer.
 const SECTION_GAP: i32 = 2 * PAD;
@@ -26,6 +25,7 @@ struct Win {
     hvsc: PathSetting,
     index: PathSetting,
     build: Button,
+    update: Button,
     hint: StaticText,
     gauge: Bar,
     status: StaticText,
@@ -34,6 +34,8 @@ struct Win {
     /// The index build in progress, if any.
     job: Rc<RefCell<Option<Job>>>,
     gauge_shown: Rc<RefCell<bool>>,
+    /// True while the running job downloads HVSC rather than building an index.
+    updating: Cell<bool>,
     /// The percent last written to the status line while a build runs.
     shown_percent: Cell<i32>,
 }
@@ -87,8 +89,16 @@ pub fn show(parent: &Frame, prefs: &Rc<RefCell<Prefs>>) {
     let build_row = BoxSizer::builder(Orientation::Horizontal).build();
     let build = Button::builder(&panel).with_label("Build index...").build();
     grow(&build);
+    let update = Button::builder(&panel).with_label("Update HVSC...").build();
+    grow(&update);
     let hint = StaticText::builder(&panel).with_label(" ").build();
     build_row.add(&build, 0, SizerFlag::AlignCenterVertical, 0);
+    build_row.add(
+        &update,
+        0,
+        SizerFlag::AlignCenterVertical | SizerFlag::Left,
+        PAD,
+    );
     build_row.add(
         &hint,
         1,
@@ -119,10 +129,7 @@ pub fn show(parent: &Frame, prefs: &Rc<RefCell<Prefs>>) {
     root.add_stretch_spacer(1);
     let close = Button::builder(&panel).with_label("Close").build();
     grow(&close);
-    // the HVSC collection page: opens in the default browser
-    let link = hyperlink(&panel, "Download the HVSC collection", HVSC_DOWNLOAD_URL);
     let close_row = BoxSizer::builder(Orientation::Horizontal).build();
-    close_row.add(&link, 0, SizerFlag::AlignCenterVertical, 0);
     close_row.add_stretch_spacer(1);
     close_row.add(&close, 0, SizerFlag::empty(), 0);
     root.add_sizer(&close_row, 0, SizerFlag::Expand | SizerFlag::All, PAD);
@@ -133,6 +140,7 @@ pub fn show(parent: &Frame, prefs: &Rc<RefCell<Prefs>>) {
         hvsc,
         index,
         build,
+        update,
         hint,
         gauge,
         status,
@@ -140,6 +148,7 @@ pub fn show(parent: &Frame, prefs: &Rc<RefCell<Prefs>>) {
         prefs: prefs.clone(),
         job: Rc::new(RefCell::new(None)),
         gauge_shown: Rc::new(RefCell::new(false)),
+        updating: Cell::new(false),
         shown_percent: Cell::new(0),
     };
     win.connect(close);
@@ -213,6 +222,8 @@ impl Win {
 
         let win = self.clone();
         self.build.on_click(move |_| win.on_build());
+        let win = self.clone();
+        self.update.on_click(move |_| win.on_update());
     }
 
     /// A setting changed: remember it and redraw.
@@ -236,19 +247,88 @@ impl Win {
         self.hvsc.button.enable(idle);
         self.index.button.enable(idle);
 
-        self.build
-            .set_label(if idle { "Build index..." } else { "Cancel" });
-        self.build.enable(!idle || hvsc.is_some());
-        self.hint.set_label(if idle && hvsc.is_none() {
-            "Select the HVSC folder first"
+        let updating = self.updating.get();
+        self.build.set_label(if idle || updating {
+            "Build index..."
         } else {
-            " "
+            "Cancel"
+        });
+        self.build
+            .enable(if idle { hvsc.is_some() } else { !updating });
+        self.update
+            .set_label(if updating { "Cancel" } else { "Update HVSC..." });
+        self.update
+            .enable(if idle { hvsc.is_some() } else { updating });
+        self.hint.set_label(&match (&hvsc, idle) {
+            (None, true) => "Select the HVSC folder first".to_string(),
+            (Some(dir), true) => match sync::local_version(dir) {
+                Some(release) => format!("Installed: HVSC release {release}"),
+                None => "No HVSC release found in this folder".to_string(),
+            },
+            _ => " ".to_string(),
         });
 
         let width = self.panel.get_client_size().width - 2 * PAD;
         self.hvsc.set_caption(hvsc.as_deref(), width);
         self.index.set_caption(index.as_deref(), width);
         self.panel.layout();
+    }
+
+    fn on_update(&self) {
+        if let Some(job) = self.job.borrow().as_ref() {
+            job.cancel();
+            return;
+        }
+        let Some(hvsc) = self.prefs.borrow().hvsc.clone() else {
+            return;
+        };
+        self.start("Checking HVSC...", Job::plan(hvsc), true);
+    }
+
+    /// Called when the online check is done: asks before any download, and says so when there is nothing to do.
+    fn on_planned(&self, plan: sync::Plan) {
+        let Some(hvsc) = self.prefs.borrow().hvsc.clone() else {
+            return;
+        };
+        if !plan.updated {
+            self.status.set_label(&format!(
+                "HVSC is already at the latest release ({}).",
+                plan.latest
+            ));
+            return;
+        }
+        let question = match plan.previous {
+            Some(from) => format!(
+                "Update HVSC from release {from} to {}? The full release (about 80 MB) is downloaded and replaces the contents of {} with it.",
+                plan.latest,
+                hvsc.display()
+            ),
+            None => format!(
+                "Download HVSC release {} (about 80 MB) into {}? It replaces the contents of that folder with it.",
+                plan.latest,
+                hvsc.display()
+            ),
+        };
+        let ask = MessageDialog::builder(&self.dialog, &question, TITLE)
+            .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::IconQuestion)
+            .build();
+        if ask.show_modal() != ID_YES {
+            self.status.set_label("");
+            return;
+        }
+        self.start("Updating HVSC...", Job::sync(hvsc), true);
+    }
+
+    /// Starts `job` with the progress bar showing `label`.
+    fn start(&self, label: &str, job: Job, updating: bool) {
+        self.reveal();
+        self.gauge.set_value(0);
+        self.status.set_label(label);
+        self.shown_percent.set(0);
+        self.updating.set(updating);
+        *self.job.borrow_mut() = Some(job);
+        self.timer.start(TICK_MS, false);
+        self.sync();
     }
 
     fn on_build(&self) {
@@ -276,13 +356,7 @@ impl Win {
             return;
         };
 
-        self.reveal();
-        self.gauge.set_value(0);
-        self.status.set_label("Building the index...");
-        self.shown_percent.set(0);
-        *self.job.borrow_mut() = Some(Job::build(hvsc, path));
-        self.timer.start(TICK_MS, false);
-        self.sync();
+        self.start("Building the index...", Job::build(hvsc, path), false);
     }
 
     /// Shows the progress bar and status line the first time a build starts.
@@ -307,15 +381,26 @@ impl Win {
         let Some(result) = result else {
             // the text only changes when the whole percent does: no redraw 10 times a second
             if self.shown_percent.replace(percent) != percent {
-                self.status.set_label(&format!("Building the index... {percent}%"));
+                let what = if self.updating.get() {
+                    "Updating HVSC"
+                } else {
+                    "Building the index"
+                };
+                self.status.set_label(&format!("{what}... {percent}%"));
             }
             return;
         };
 
         self.timer.stop();
         *self.job.borrow_mut() = None;
+        self.updating.set(false);
         self.gauge.set_value(if result.is_ok() { 100 } else { 0 });
         let text = match result {
+            Ok(Outcome::Planned(plan)) => {
+                self.on_planned(plan);
+                self.sync();
+                return;
+            }
             Ok(Outcome::Built { path, summary }) => {
                 self.prefs.borrow_mut().index = Some(path.clone());
                 self.prefs.borrow().save();
@@ -324,6 +409,20 @@ impl Win {
                     summary.tunes,
                     summary.bytes as f64 / 1e6
                 )
+            }
+            Ok(Outcome::Synced(summary)) if !summary.updated => {
+                format!(
+                    "HVSC is already at the latest release ({}).",
+                    summary.latest
+                )
+            }
+            Ok(Outcome::Synced(summary)) => {
+                let rebuild = if self.prefs.borrow().index.is_some() {
+                    " Please rebuild the index."
+                } else {
+                    ""
+                };
+                format!("HVSC updated to release {}.{rebuild}", summary.latest)
             }
             Ok(Outcome::Scanned(_)) => String::new(), // not started from here
             Err(e) if e == CANCELLED => "Cancelled.".to_string(),

@@ -6,4 +6,19 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Downloading and unpacking HVSC (`sync` module). Off by default so that the matching code stays
+# dependency-free; the command line tool and the GUI enable it.
+sync = ["dep:ureq", "dep:rustls", "dep:sevenz-rust2", "dep:md-5"]
+
 [dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+# ring (not the default aws-lc) as the TLS crypto provider: it needs no CMake
+rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["ppmd"], optional = true }
+# MD5 of the SID files, for the old Songlengths.txt format (see `songlengths`)
+md-5 = { version = "0.10", optional = true }
+
+[dev-dependencies]
+# writes the archives the sync tests unpack
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress", "util"] }

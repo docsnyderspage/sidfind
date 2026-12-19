@@ -362,8 +362,8 @@ impl Machine {
             0x80 | 0x82 | 0x89 | 0xc2 | 0xe2 => {
                 self.fetch();
             }
-            0x04 | 0x44 | 0x64 | 0x14 | 0x34 | 0x54 | 0x74 | 0xd4 | 0xf4 | 0x0c | 0x1c | 0x3c | 0x5c
-            | 0x7c | 0xdc | 0xfc => {
+            0x04 | 0x44 | 0x64 | 0x14 | 0x34 | 0x54 | 0x74 | 0xd4 | 0xf4 | 0x0c | 0x1c | 0x3c
+            | 0x5c | 0x7c | 0xdc | 0xfc => {
                 let mode = match op {
                     0x04 | 0x44 | 0x64 => 1,
                     0x0c => 3,
@@ -486,7 +486,9 @@ impl Machine {
                 if aaa == 4 && bbb == 2 {
                     return unsupported; // STA #imm
                 }
-                let Some(addr) = self.addr_alu(bbb) else { return unsupported };
+                let Some(addr) = self.addr_alu(bbb) else {
+                    return unsupported;
+                };
                 if aaa == 4 {
                     self.write(addr, self.a);
                     return None;
@@ -515,7 +517,9 @@ impl Machine {
                     return unsupported;
                 }
                 let by_y = aaa == 4 || aaa == 5;
-                let Some(addr) = self.addr_rmw(bbb, by_y) else { return unsupported };
+                let Some(addr) = self.addr_rmw(bbb, by_y) else {
+                    return unsupported;
+                };
                 match aaa {
                     4 => self.write(addr, self.x),
                     5 => {
@@ -542,7 +546,9 @@ impl Machine {
                 if !ok {
                     return unsupported;
                 }
-                let Some(addr) = self.addr_rmw(bbb, false) else { return unsupported };
+                let Some(addr) = self.addr_rmw(bbb, false) else {
+                    return unsupported;
+                };
                 if aaa == 4 {
                     self.write(addr, self.y);
                     return None;
@@ -588,7 +594,11 @@ pub fn run_prg(load: u16, data: &[u8], max_cycles: u64) -> Run {
             }
         }
         if stop != Stop::Budget || m.cycles >= max_cycles {
-            return Run { stop, cycles: m.cycles, chunks };
+            return Run {
+                stop,
+                cycles: m.cycles,
+                chunks,
+            };
         }
     }
 }
@@ -619,9 +629,13 @@ mod tests {
 
     #[test]
     fn finds_sys_target() {
-        let line = [0x0b, 0x08, 0x0a, 0x00, 0x9e, b'2', b'0', b'6', b'1', 0, 0, 0];
+        let line = [
+            0x0b, 0x08, 0x0a, 0x00, 0x9e, b'2', b'0', b'6', b'1', 0, 0, 0,
+        ];
         assert_eq!(sys_target(&line), Some(2061));
-        let spaced = [0x0d, 0x08, 0xce, 0x07, 0x9e, b' ', b'(', b'2', b'0', b'6', b'4', b')', 0, 0];
+        let spaced = [
+            0x0d, 0x08, 0xce, 0x07, 0x9e, b' ', b'(', b'2', b'0', b'6', b'4', b')', 0, 0,
+        ];
         assert_eq!(sys_target(&spaced), Some(2064));
         assert_eq!(sys_target(&[0; 80]), None);
     }
@@ -629,7 +643,9 @@ mod tests {
     #[test]
     fn copy_loop_and_idle() {
         // ldx #3; loop: lda $1100,x; sta $1200,x; dex; bpl loop; jmp *
-        let mut code = vec![0xa2, 0x03, 0xbd, 0x00, 0x11, 0x9d, 0x00, 0x12, 0xca, 0x10, 0xf7];
+        let mut code = vec![
+            0xa2, 0x03, 0xbd, 0x00, 0x11, 0x9d, 0x00, 0x12, 0xca, 0x10, 0xf7,
+        ];
         code.extend_from_slice(&[0x4c, 0x0b, 0x10]);
         code.resize(0x100, 0);
         code.extend_from_slice(&[10, 20, 30, 40]);
@@ -673,7 +689,10 @@ mod tests {
     #[test]
     fn banking_exposes_io_or_ram() {
         // $01 = $37: write to $d020 goes to I/O; $01 = $34: it lands in RAM
-        let (m, _) = run(&[0xa9, 0x05, 0x8d, 0x20, 0xd0, 0xa9, 0x34, 0x85, 0x01, 0xa9, 0x07, 0x8d, 0x20, 0xd0, 0x4c, 0x0e, 0x10]);
+        let (m, _) = run(&[
+            0xa9, 0x05, 0x8d, 0x20, 0xd0, 0xa9, 0x34, 0x85, 0x01, 0xa9, 0x07, 0x8d, 0x20, 0xd0,
+            0x4c, 0x0e, 0x10,
+        ]);
         assert_eq!(m.io[0x20], 0x05);
         assert_eq!(m.ram[0xd020], 0x07);
     }
@@ -697,7 +716,11 @@ mod tests {
         code.extend_from_slice(&[0xa9, 0xbb, 0x8d, 0x00, 0x20, 0x4c, 0x14, 0x10]);
         let run = run_prg(0x1000, &code, 10_000_000);
         assert_eq!(run.stop, Stop::Idle(0x1014));
-        let has = |v: u8| run.chunks.iter().any(|c| c.starts_with(&[v]) && c.len() >= 256);
+        let has = |v: u8| {
+            run.chunks
+                .iter()
+                .any(|c| c.starts_with(&[v]) && c.len() >= 256)
+        };
         assert!(has(0xaa) && has(0xbb));
     }
 
@@ -712,8 +735,8 @@ mod tests {
     fn illegal_opcodes_that_unpackers_use() {
         // lda #$f0; sta $10; lax $10; dcp $10; isc $10; slo $10; nop #1; nop $10; jmp *
         let (m, stop) = run(&[
-            0xa9, 0xf0, 0x85, 0x10, 0xa7, 0x10, 0xc7, 0x10, 0xe7, 0x10, 0x07, 0x10, 0x80, 0x01, 0x04, 0x10,
-            0x4c, 0x10, 0x10,
+            0xa9, 0xf0, 0x85, 0x10, 0xa7, 0x10, 0xc7, 0x10, 0xe7, 0x10, 0x07, 0x10, 0x80, 0x01,
+            0x04, 0x10, 0x4c, 0x10, 0x10,
         ]);
         assert_eq!(stop, Stop::Idle(0x1010));
         assert_eq!(m.x, 0xf0); // LAX loaded both A and X
@@ -726,8 +749,8 @@ mod tests {
         // clc; lda #$01; sta $10; slo $10 (mem = 2, A = 3); rla $10 (mem = 4, A = 3 & 4 = 0);
         // sre $10 (mem = 2, A = 0 ^ 2 = 2); sec; lda #0; isc $10 (mem = 3, A = 0 - 3)
         let (m, _) = run(&[
-            0x18, 0xa9, 0x01, 0x85, 0x10, 0x07, 0x10, 0x27, 0x10, 0x47, 0x10, 0x38, 0xa9, 0x00, 0xe7, 0x10,
-            0x4c, 0x10, 0x10,
+            0x18, 0xa9, 0x01, 0x85, 0x10, 0x07, 0x10, 0x27, 0x10, 0x47, 0x10, 0x38, 0xa9, 0x00,
+            0xe7, 0x10, 0x4c, 0x10, 0x10,
         ]);
         assert_eq!(m.ram[0x10], 3);
         assert_eq!(m.a, 0xfd);
@@ -750,7 +773,9 @@ mod tests {
     #[test]
     fn basic_program_loaded_at_0800_is_started_at_its_sys_target() {
         // $0800: 0, then the line `10 SYS 2064` at $0801
-        let mut data = vec![0, 0x0b, 0x08, 0x0a, 0x00, 0x9e, b'2', b'0', b'6', b'4', 0, 0, 0];
+        let mut data = vec![
+            0, 0x0b, 0x08, 0x0a, 0x00, 0x9e, b'2', b'0', b'6', b'4', 0, 0, 0,
+        ];
         data.resize(2064 - 0x0800, 0xea);
         data.extend_from_slice(&[0x4c, 0x10, 0x08]);
         let run = run_prg(0x0800, &data, 1000);

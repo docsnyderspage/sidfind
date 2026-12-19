@@ -73,7 +73,10 @@ pub fn fingerprints(data: &[u8], p: Params) -> Vec<u64> {
         }
         let mut kept = Vec::new();
         winnow(&stream, p.sampling, &mut kept);
-        out.extend(kept.into_iter().map(|v| (v >> (65 - FINGERPRINT_BITS)) << 1 | masked as u64));
+        out.extend(
+            kept.into_iter()
+                .map(|v| (v >> (65 - FINGERPRINT_BITS)) << 1 | masked as u64),
+        );
     }
     out.sort_unstable();
     out.dedup();
@@ -125,14 +128,20 @@ fn mix(mut h: u64) -> u64 {
 impl Index {
     pub fn new(params: Params) -> Self {
         assert!(params.window > 0 && params.sampling > 0);
-        Index { params, windows: HashMap::new(), filter: vec![0; 1 << (FILTER_BITS - 6)] }
+        Index {
+            params,
+            windows: HashMap::new(),
+            filter: vec![0; 1 << (FILTER_BITS - 6)],
+        }
     }
 
     /// Registers a query under the given id; its data may come from several sources (e.g. the
     /// raw file and its unpacked memory). Returns how many distinct fingerprints it contributes.
     pub fn add(&mut self, id: u32, sources: &[&[u8]]) -> usize {
-        let distinct: HashSet<u64> =
-            sources.iter().flat_map(|data| fingerprints(data, self.params)).collect();
+        let distinct: HashSet<u64> = sources
+            .iter()
+            .flat_map(|data| fingerprints(data, self.params))
+            .collect();
         for &fp in &distinct {
             self.windows.entry(fp).or_default().push(id);
             let bit = filter_bit(fp);
@@ -153,7 +162,10 @@ impl Index {
                 shared.entry(q).or_default().push(fp);
             }
         }
-        shared.into_iter().map(|(query, windows)| Hit { query, windows }).collect()
+        shared
+            .into_iter()
+            .map(|(query, windows)| Hit { query, windows })
+            .collect()
     }
 
     /// Matches the queries against every tune of a precomputed index.
@@ -166,7 +178,10 @@ impl Index {
                 }
             }
         }
-        shared.into_iter().map(|((tune, query), windows)| (tune, Hit { query, windows })).collect()
+        shared
+            .into_iter()
+            .map(|((tune, query), windows)| (tune, Hit { query, windows }))
+            .collect()
     }
 }
 
@@ -232,11 +247,15 @@ pub fn for_each_masked_window(data: &[u8], w: usize, mut f: impl FnMut(usize, u6
             continue;
         }
         let mut seen = [false; 256];
-        let distinct = (0..w).filter(|&i| kept[i] && !std::mem::replace(&mut seen[buf[i] as usize], true)).count();
+        let distinct = (0..w)
+            .filter(|&i| kept[i] && !std::mem::replace(&mut seen[buf[i] as usize], true))
+            .count();
         if distinct < MASKED_MIN_DISTINCT {
             continue;
         }
-        let h = buf.iter().fold(MASKED_SALT, |h, &b| h.wrapping_mul(BASE).wrapping_add(b as u64 + 1));
+        let h = buf.iter().fold(MASKED_SALT, |h, &b| {
+            h.wrapping_mul(BASE).wrapping_add(b as u64 + 1)
+        });
         f(pos, h);
     }
 }
@@ -245,8 +264,14 @@ pub fn for_each_masked_window(data: &[u8], w: usize, mut f: impl FnMut(usize, u6
 mod tests {
     use super::*;
 
-    pub const EXACT: Params = Params { window: 12, sampling: 1 };
-    pub const SAMPLED: Params = Params { window: 12, sampling: 64 };
+    pub const EXACT: Params = Params {
+        window: 12,
+        sampling: 1,
+    };
+    pub const SAMPLED: Params = Params {
+        window: 12,
+        sampling: 64,
+    };
 
     pub fn noise(n: usize, seed: u32) -> Vec<u8> {
         let mut s = seed;
@@ -330,8 +355,18 @@ mod tests {
         // starts inside an instruction reads a rewritten operand as an opcode), so about half
         // of them match.
         let (found, total) = (count_kinds(&hits[0].windows), count_kinds(&tune_fps));
-        assert!(found[1] * 10 > total[1] * 4, "masked: {} of {}", found[1], total[1]);
-        assert!(found[0] * 10 < total[0], "exact: {} of {}", found[0], total[0]);
+        assert!(
+            found[1] * 10 > total[1] * 4,
+            "masked: {} of {}",
+            found[1],
+            total[1]
+        );
+        assert!(
+            found[0] * 10 < total[0],
+            "exact: {} of {}",
+            found[0],
+            total[0]
+        );
         // unrelated code is not matched just for being code
         let unrelated: Vec<u8> = tune.iter().map(|b| b ^ 0x55).collect();
         assert!(index.scan(&fingerprints(&unrelated, EXACT)).is_empty());
@@ -347,16 +382,27 @@ mod tests {
             a.splice(150..150, shared.iter().copied());
             b.splice(70..70, shared.iter().copied());
             let fb = fingerprints(&b, SAMPLED);
-            assert!(fingerprints(&a, SAMPLED).iter().any(|f| fb.binary_search(f).is_ok()), "seed {seed}");
+            assert!(
+                fingerprints(&a, SAMPLED)
+                    .iter()
+                    .any(|f| fb.binary_search(f).is_ok()),
+                "seed {seed}"
+            );
         }
     }
 
     #[test]
     fn sampling_shrinks_the_fingerprint_set() {
         let data = noise(20_000, 3);
-        let (all, some) = (fingerprints(&data, EXACT).len(), fingerprints(&data, SAMPLED).len());
+        let (all, some) = (
+            fingerprints(&data, EXACT).len(),
+            fingerprints(&data, SAMPLED).len(),
+        );
         assert!(some * 20 < all && some * 40 > all / 2, "{some} of {all}");
-        assert!(!fingerprints(&noise(30, 5), SAMPLED).is_empty(), "short tunes keep a fingerprint");
+        assert!(
+            !fingerprints(&noise(30, 5), SAMPLED).is_empty(),
+            "short tunes keep a fingerprint"
+        );
     }
 
     #[test]

@@ -1,9 +1,14 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sidfind_core::scan::Params;
-use sidfind_core::{build_index, identify, Control, Identification, ScanSettings, Source, DEFAULT_INDEX_SAMPLING, DEFAULT_WINDOW};
+use sidfind_core::sync;
+use sidfind_core::{
+    Control, DEFAULT_INDEX_SAMPLING, DEFAULT_WINDOW, Identification, ScanSettings, Source,
+    build_index, identify,
+};
 
 const USAGE: &str = "\
 sidfind - find which HVSC tune is used in a C64 .prg file or VICE snapshot (.vsf)
@@ -13,6 +18,7 @@ USAGE:
                                         (a snapshot is recognised by its contents)
     sidfind --build-index <FILE> --hvsc <DIR>
                                         precompute an index of HVSC (optional, see below)
+    sidfind --sync --hvsc <DIR>         download the latest HVSC into DIR (or update the one there)
 
 OPTIONS:
     --hvsc <DIR>     Path to the HVSC root (the folder holding DEMOS, GAMES, MUSICIANS).
@@ -28,6 +34,13 @@ OPTIONS:
                      well under a second, but a PRG that shares little with a tune can be
                      ranked slightly differently than on the fly (rerun with --hvsc if a
                      result looks doubtful).
+    --sync           Bring the HVSC folder given by --hvsc up to the latest release (or
+                     download it if the folder is missing or empty). Downloads the full 7z
+                     archive (about 80 MB) and replaces the folder only when the new
+                     collection is complete and verified. Rebuild an index afterwards.
+    --check          With --sync: only report the local and the latest release.
+    --mirror <URL>   With --sync: where the archives are (default
+                     https://hvsc.brona.dk/HVSC/, or the SIDFIND_HVSC_MIRROR variable).
     --sampling <N>   With --build-index: how sparse the sample is (default 40, about
                      170 MB). Smaller means a larger and more accurate index: 64 is about
                      105 MB, 32 about 210 MB, 16 about 400 MB. A tune sharing at least
@@ -53,6 +66,9 @@ struct Options {
     hvsc: Option<PathBuf>,
     index: Option<PathBuf>,
     build_index: Option<PathBuf>,
+    sync: bool,
+    check: bool,
+    mirror: Option<String>,
     window: Option<usize>,
     sampling: Option<usize>,
     top: usize,
@@ -89,6 +105,9 @@ fn parse_args() -> Result<Parsed, String> {
         hvsc: None,
         index: None,
         build_index: None,
+        sync: false,
+        check: false,
+        mirror: None,
         window: None,
         sampling: None,
         top: 3,
@@ -113,7 +132,18 @@ fn parse_args() -> Result<Parsed, String> {
             Some("-V" | "--version") => return Ok(Parsed::Version),
             Some("--hvsc") => o.hvsc = Some(value("--hvsc", args.next(), "a directory")?.into()),
             Some("--index") => o.index = Some(value("--index", args.next(), "a file")?.into()),
-            Some("--build-index") => o.build_index = Some(value("--build-index", args.next(), "a file")?.into()),
+            Some("--build-index") => {
+                o.build_index = Some(value("--build-index", args.next(), "a file")?.into())
+            }
+            Some("--sync") => o.sync = true,
+            Some("--check") => o.check = true,
+            Some("--mirror") => {
+                o.mirror = Some(
+                    value("--mirror", args.next(), "a URL")?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            }
             Some("--window") => o.window = Some(number("--window", args.next())?),
             Some("--sampling") => o.sampling = Some(number("--sampling", args.next())?),
             Some("--top") => o.top = number("--top", args.next())?,
@@ -131,7 +161,17 @@ fn parse_args() -> Result<Parsed, String> {
     if o.sampling.is_some() && o.build_index.is_none() {
         return Err("--sampling only applies to --build-index".into());
     }
-    if o.build_index.is_some() {
+    if (o.check || o.mirror.is_some()) && !o.sync {
+        return Err("--check and --mirror only apply to --sync".into());
+    }
+    if o.sync {
+        if o.hvsc.is_none() && std::env::var_os("SIDFIND_HVSC").is_none() {
+            return Err("--sync needs the HVSC folder: use --hvsc <DIR>".into());
+        }
+        if o.build_index.is_some() || o.index.is_some() || !o.prgs.is_empty() {
+            return Err("--sync only updates HVSC; run sidfind again to scan or index".into());
+        }
+    } else if o.build_index.is_some() {
         if o.hvsc.is_none() && std::env::var_os("SIDFIND_HVSC").is_none() {
             return Err("--build-index needs the HVSC to index: use --hvsc <DIR>".into());
         }
@@ -172,11 +212,64 @@ fn main() -> ExitCode {
 fn run(opts: &Options) -> Result<(), String> {
     // status lines go to stderr, results to stdout
     let notice = |m: &str| eprintln!("{m}");
-    let ctl = Control { notice: Some(&notice), ..Control::default() };
+    let ctl = Control {
+        notice: Some(&notice),
+        ..Control::default()
+    };
+
+    if opts.sync {
+        let hvsc = opts
+            .hvsc
+            .clone()
+            .or_else(|| std::env::var_os("SIDFIND_HVSC").map(PathBuf::from))
+            .unwrap();
+        let mirror = opts
+            .mirror
+            .clone()
+            .or_else(|| std::env::var("SIDFIND_HVSC_MIRROR").ok())
+            .unwrap_or_else(|| sync::DEFAULT_MIRROR.into());
+        if opts.check {
+            let found = sync::check(&hvsc, &mirror)?;
+            let local = found.previous.map_or("none".to_string(), |v| v.to_string());
+            eprintln!("local release: {local}, latest release: {}", found.latest);
+            eprintln!(
+                "{}",
+                if found.updated {
+                    "an update is available (run with --sync)"
+                } else {
+                    "up to date"
+                }
+            );
+            return Ok(());
+        }
+        let last = AtomicUsize::new(101);
+        let progress = |done: usize, total: usize| {
+            let percent = (done * 100).checked_div(total).unwrap_or(0).min(100);
+            if last.swap(percent, Ordering::Relaxed) != percent {
+                eprint!("\r{percent:3}%");
+            }
+        };
+        let ctl = Control {
+            progress: Some(&progress),
+            ..ctl
+        };
+        let summary = sync::sync_hvsc(&hvsc, &mirror, &ctl)?;
+        eprintln!();
+        if summary.updated {
+            eprintln!("rebuild your index (--build-index) to include the changes");
+        }
+        return Ok(());
+    }
 
     if let Some(out) = &opts.build_index {
-        let hvsc = opts.hvsc.clone().or_else(|| std::env::var_os("SIDFIND_HVSC").map(PathBuf::from));
-        let params = Params { window: opts.window.unwrap_or(DEFAULT_WINDOW), sampling: opts.sampling.unwrap_or(DEFAULT_INDEX_SAMPLING) };
+        let hvsc = opts
+            .hvsc
+            .clone()
+            .or_else(|| std::env::var_os("SIDFIND_HVSC").map(PathBuf::from));
+        let params = Params {
+            window: opts.window.unwrap_or(DEFAULT_WINDOW),
+            sampling: opts.sampling.unwrap_or(DEFAULT_INDEX_SAMPLING),
+        };
         let summary = build_index(&hvsc.unwrap(), out, params, &ctl)?;
         eprintln!(
             "wrote {}: {} tunes, {} fingerprints, {:.0} MB",
@@ -188,7 +281,12 @@ fn run(opts: &Options) -> Result<(), String> {
         return Ok(());
     }
 
-    let settings = ScanSettings { window: opts.window, top: opts.top, min_score: opts.min_score, cycles: opts.cycles };
+    let settings = ScanSettings {
+        window: opts.window,
+        top: opts.top,
+        min_score: opts.min_score,
+        cycles: opts.cycles,
+    };
     println!("SIDFind v{}", env!("CARGO_PKG_VERSION"));
     for found in identify(&opts.prgs, &opts.source()?, &settings, &ctl)? {
         report(&found);
@@ -199,12 +297,21 @@ fn run(opts: &Options) -> Result<(), String> {
 fn report(found: &Identification) {
     println!("Scanning file {}", found.path.display());
     if found.matches.is_empty() {
-        println!("   no match ({} distinct windows checked; {})", found.windows, found.emulation);
+        println!(
+            "   no match ({} distinct windows checked; {})",
+            found.windows, found.emulation
+        );
         println!("   the tune may be packed, relocated or not in HVSC (see --min-score, --window)");
         return;
     }
     for m in &found.matches {
-        println!("   {} {:>5.1}% of tune data found, score {:>7.1}  /{}", bar(m.share), 100.0 * m.share, m.score, m.name);
+        println!(
+            "   {} {:>5.1}% of tune data found, score {:>7.1}  /{}",
+            bar(m.share),
+            100.0 * m.share,
+            m.score,
+            m.name
+        );
     }
 }
 

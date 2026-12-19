@@ -41,7 +41,10 @@ pub fn show(parent: &Frame) {
         GAP,
     );
     root.add_spacer(2 * PAD);
-    for line in [format!("Version {VERSION}"), format!("Build {BUILT} ({BUILD})")] {
+    for line in [
+        format!("Version {VERSION}"),
+        format!("Build {BUILT} ({BUILD})"),
+    ] {
         let text = StaticText::builder(&panel).with_label(&line).build();
         root.add(
             &text,

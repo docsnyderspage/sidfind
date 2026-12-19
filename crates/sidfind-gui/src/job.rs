@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use sidfind_core::api::CANCELLED;
 use sidfind_core::scan::Params;
 use sidfind_core::{
     Control, DEFAULT_INDEX_SAMPLING, DEFAULT_WINDOW, Identification, IndexSummary, ScanSettings,
     Source, build_index, identify,
+    sync::{self, SyncSummary},
 };
 
 pub enum Outcome {
@@ -19,6 +21,8 @@ pub enum Outcome {
         summary: IndexSummary,
     },
     Scanned(Vec<Identification>),
+    Synced(SyncSummary),
+    Planned(sync::Plan),
 }
 
 pub type JobResult = Result<Outcome, String>;
@@ -72,6 +76,28 @@ impl Job {
             };
             let summary = build_index(&hvsc, &out, params, ctl)?;
             Ok(Outcome::Built { path: out, summary })
+        })
+    }
+
+    /// Brings the HVSC folder `hvsc` up to the latest release (downloads about 80 MB).
+    pub fn sync(hvsc: PathBuf) -> Job {
+        Job::spawn(move |ctl| {
+            let mirror = std::env::var("SIDFIND_HVSC_MIRROR")
+                .unwrap_or_else(|_| sync::DEFAULT_MIRROR.into());
+            sync::sync_hvsc(&hvsc, &mirror, ctl).map(Outcome::Synced)
+        })
+    }
+
+    /// Finds out what [`Job::sync`] would download for `hvsc`, without downloading it.
+    pub fn plan(hvsc: PathBuf) -> Job {
+        Job::spawn(move |ctl| {
+            let mirror = std::env::var("SIDFIND_HVSC_MIRROR")
+                .unwrap_or_else(|_| sync::DEFAULT_MIRROR.into());
+            let plan = sync::plan(&hvsc, &mirror)?;
+            if ctl.cancelled() {
+                return Err(CANCELLED.into());
+            }
+            Ok(Outcome::Planned(plan))
         })
     }
 

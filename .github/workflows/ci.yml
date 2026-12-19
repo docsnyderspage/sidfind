@@ -19,6 +19,14 @@ permissions:
   contents: read
 
 jobs:
+  # Fails when a file is not formatted with rustfmt's defaults (run `cargo fmt --all` to fix). It changes
+  # nothing and builds nothing, so it needs no cache and covers the GUI crate too.
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo fmt --all -- --check
+
   test:
     strategy:
       fail-fast: false
