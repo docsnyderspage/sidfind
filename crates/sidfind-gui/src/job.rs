@@ -82,18 +82,27 @@ impl Job {
     /// Brings the HVSC folder `hvsc` up to the latest release (downloads about 80 MB).
     pub fn sync(hvsc: PathBuf) -> Job {
         Job::spawn(move |ctl| {
-            let mirror = std::env::var("SIDFIND_HVSC_MIRROR")
-                .unwrap_or_else(|_| sync::DEFAULT_MIRROR.into());
-            sync::sync_hvsc(&hvsc, &mirror, ctl).map(Outcome::Synced)
+            let mirror = std::env::var("SIDFIND_HVSC_MIRROR").ok();
+            sync::sync_hvsc(
+                &hvsc,
+                sync::VERSION_API,
+                sync::version_cache().as_deref(),
+                mirror.as_deref(),
+                ctl,
+            )
+            .map(Outcome::Synced)
         })
     }
 
     /// Finds out what [`Job::sync`] would download for `hvsc`, without downloading it.
     pub fn plan(hvsc: PathBuf) -> Job {
         Job::spawn(move |ctl| {
-            let mirror = std::env::var("SIDFIND_HVSC_MIRROR")
-                .unwrap_or_else(|_| sync::DEFAULT_MIRROR.into());
-            let plan = sync::plan(&hvsc, &mirror)?;
+            let plan = sync::plan(
+                &hvsc,
+                sync::VERSION_API,
+                sync::version_cache().as_deref(),
+                ctl,
+            )?;
             if ctl.cancelled() {
                 return Err(CANCELLED.into());
             }

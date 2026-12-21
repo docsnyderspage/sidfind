@@ -39,8 +39,11 @@ OPTIONS:
                      archive (about 80 MB) and replaces the folder only when the new
                      collection is complete and verified. Rebuild an index afterwards.
     --check          With --sync: only report the local and the latest release.
-    --mirror <URL>   With --sync: where the archives are (default
-                     https://hvsc.brona.dk/HVSC/, or the SIDFIND_HVSC_MIRROR variable).
+    --force-check    With --sync: ask the HVSC version API now, instead of using the
+                     answer kept from the last 24 hours.
+    --mirror <URL>   With --sync: download HVSC_<n>-all-of-them.7z from this folder instead
+                     of the location the HVSC version API names (or set the
+                     SIDFIND_HVSC_MIRROR variable).
     --sampling <N>   With --build-index: how sparse the sample is (default 40, about
                      170 MB). Smaller means a larger and more accurate index: 64 is about
                      105 MB, 32 about 210 MB, 16 about 400 MB. A tune sharing at least
@@ -68,6 +71,7 @@ struct Options {
     build_index: Option<PathBuf>,
     sync: bool,
     check: bool,
+    force_check: bool,
     mirror: Option<String>,
     window: Option<usize>,
     sampling: Option<usize>,
@@ -107,6 +111,7 @@ fn parse_args() -> Result<Parsed, String> {
         build_index: None,
         sync: false,
         check: false,
+        force_check: false,
         mirror: None,
         window: None,
         sampling: None,
@@ -137,6 +142,7 @@ fn parse_args() -> Result<Parsed, String> {
             }
             Some("--sync") => o.sync = true,
             Some("--check") => o.check = true,
+            Some("--force-check") => o.force_check = true,
             Some("--mirror") => {
                 o.mirror = Some(
                     value("--mirror", args.next(), "a URL")?
@@ -161,8 +167,8 @@ fn parse_args() -> Result<Parsed, String> {
     if o.sampling.is_some() && o.build_index.is_none() {
         return Err("--sampling only applies to --build-index".into());
     }
-    if (o.check || o.mirror.is_some()) && !o.sync {
-        return Err("--check and --mirror only apply to --sync".into());
+    if (o.check || o.mirror.is_some() || o.force_check) && !o.sync {
+        return Err("--check, --mirror and --force-check only apply to --sync".into());
     }
     if o.sync {
         if o.hvsc.is_none() && std::env::var_os("SIDFIND_HVSC").is_none() {
@@ -226,10 +232,20 @@ fn run(opts: &Options) -> Result<(), String> {
         let mirror = opts
             .mirror
             .clone()
-            .or_else(|| std::env::var("SIDFIND_HVSC_MIRROR").ok())
-            .unwrap_or_else(|| sync::DEFAULT_MIRROR.into());
+            .or_else(|| std::env::var("SIDFIND_HVSC_MIRROR").ok());
+        if opts.force_check {
+            // the next lookup then asks the version API and stores the new answer
+            if let Some(cache) = sync::version_cache() {
+                let _ = std::fs::remove_file(cache);
+            }
+        }
         if opts.check {
-            let found = sync::check(&hvsc, &mirror)?;
+            let found = sync::check(
+                &hvsc,
+                sync::VERSION_API,
+                sync::version_cache().as_deref(),
+                &ctl,
+            )?;
             let local = found.previous.map_or("none".to_string(), |v| v.to_string());
             eprintln!("local release: {local}, latest release: {}", found.latest);
             eprintln!(
@@ -253,7 +269,13 @@ fn run(opts: &Options) -> Result<(), String> {
             progress: Some(&progress),
             ..ctl
         };
-        let summary = sync::sync_hvsc(&hvsc, &mirror, &ctl)?;
+        let summary = sync::sync_hvsc(
+            &hvsc,
+            sync::VERSION_API,
+            sync::version_cache().as_deref(),
+            mirror.as_deref(),
+            &ctl,
+        )?;
         eprintln!();
         if summary.updated {
             eprintln!("rebuild your index (--build-index) to include the changes");

@@ -11,14 +11,15 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::api::{CANCELLED, Control};
 use crate::songlengths;
 
-/// Where the archives are published. The page https://hvsc.c64.org/downloads has no
-/// machine-readable links, so this mirror's directory listing is used.
-pub const DEFAULT_MIRROR: &str = "https://hvsc.brona.dk/HVSC/";
+/// The API that names the newest release and where its full archive is, as JSON
+/// (`{"version": 85, "complete": {"url": "..."}, ...}`). A mirror given to [`sync_hvsc`] replaces that location.
+pub const VERSION_API: &str = "https://hvsc.de/api/v2/version/";
 
 /// What a sync found or did.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,18 +45,23 @@ fn parse_release(text: &str) -> Option<u32> {
         .find_map(|l| l.trim().strip_prefix("Release ")?.trim().parse().ok())
 }
 
-/// The newest release named in a directory listing, from its `HVSC_<n>-all-of-them.7z` links.
-fn parse_latest(listing: &str) -> Option<u32> {
-    listing
-        .split("HVSC_")
-        .skip(1)
-        .filter_map(|rest| {
-            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-            rest[digits..]
-                .starts_with("-all-of-them.7z")
-                .then(|| rest[..digits].parse().ok())?
-        })
-        .max()
+/// The newest release and where its full archive is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Latest {
+    pub version: u32,
+    /// The `.7z` archive of the whole collection.
+    pub url: String,
+}
+
+/// The newest release named in the answer of [`VERSION_API`]: its `version` and `complete.url` fields.
+fn parse_latest(json: &str) -> Option<Latest> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let url = value.get("complete")?.get("url")?.as_str()?;
+    (url.starts_with("https://") || url.starts_with("http://")).then_some(())?;
+    Some(Latest {
+        version: u32::try_from(value.get("version")?.as_u64()?).ok()?,
+        url: url.to_string(),
+    })
 }
 
 /// True when the folder needs the latest release: it is not an HVSC, or older. A folder that is newer than
@@ -91,15 +97,126 @@ fn base(mirror: &str) -> String {
     }
 }
 
-/// The newest release published on `mirror`.
-pub fn latest_version(mirror: &str) -> Result<u32, String> {
-    let url = base(mirror);
-    let listing = agent()
-        .get(&url)
+/// The newest release, as the version API at `api` names it.
+pub fn latest_version(api: &str) -> Result<Latest, String> {
+    let body = agent()
+        .get(api)
         .call()
         .and_then(|mut r| r.body_mut().read_to_string())
-        .map_err(|e| format!("cannot read {url}: {e}"))?;
-    parse_latest(&listing).ok_or_else(|| format!("no HVSC archive found at {url}"))
+        .map_err(|e| format!("cannot read {api}: {e}"))?;
+    parse_latest(&body).ok_or_else(|| format!("no HVSC version found at {api}"))
+}
+
+/// How long an answer of the version API is kept. HVSC publishes about twice a year.
+pub const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Where the answer of the version API is kept between runs: the user's cache folder, in a `sidfind` subfolder
+/// (`~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows, `$XDG_CACHE_HOME` or `~/.cache` elsewhere).
+/// `None` when the system names none of those; the answer is then only kept while the program runs.
+pub fn version_cache() -> Option<PathBuf> {
+    Some(cache_folder()?.join(CACHE_FILE))
+}
+
+const CACHE_FILE: &str = "sidfind-hvsc-version.json";
+
+fn cache_folder() -> Option<PathBuf> {
+    let env = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let base = if cfg!(target_os = "macos") {
+        env("HOME")?.join("Library/Caches")
+    } else if cfg!(windows) {
+        env("LOCALAPPDATA").or_else(|| env("USERPROFILE").map(|h| h.join("AppData/Local")))?
+    } else {
+        env("XDG_CACHE_HOME").or_else(|| env("HOME").map(|h| h.join(".cache")))?
+    };
+    Some(base.join("sidfind"))
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// True when an answer checked at `checked` may still be used at `now`. One dated after `now` (the clock was
+/// set back) is not trusted.
+fn is_fresh(checked: u64, now: u64) -> bool {
+    checked <= now && now - checked < CACHE_TTL.as_secs()
+}
+
+/// The last answer of this run as `(api, checked, release)`. It keeps the API from being asked twice by a
+/// long-running program (the GUI) when the cache file cannot be written.
+static MEMO: Mutex<Option<(String, u64, Latest)>> = Mutex::new(None);
+
+fn memo() -> std::sync::MutexGuard<'static, Option<(String, u64, Latest)>> {
+    MEMO.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The release in `cache` for `api`, when it was checked less than [`CACHE_TTL`] before `now`.
+fn cached_version(cache: &Path, api: &str, now: u64) -> Option<Latest> {
+    let value: serde_json::Value = serde_json::from_str(&fs::read_to_string(cache).ok()?).ok()?;
+    if value.get("api")?.as_str()? != api || !is_fresh(value.get("checked")?.as_u64()?, now) {
+        return None;
+    }
+    Some(Latest {
+        version: u32::try_from(value.get("version")?.as_u64()?).ok()?,
+        url: value.get("url")?.as_str()?.to_string(),
+    })
+}
+
+/// Stores the answer in `cache` through a temporary file, so that a program reading it at the same time never
+/// sees half of it.
+fn store_version(cache: &Path, api: &str, now: u64, latest: &Latest) -> std::io::Result<()> {
+    if let Some(parent) = cache.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut name = cache.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let temp = cache.with_file_name(name);
+    let stored = serde_json::json!({
+        "api": api, "checked": now, "version": latest.version, "url": latest.url
+    });
+    fs::write(&temp, stored.to_string())
+        .and_then(|()| fs::rename(&temp, cache))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })
+}
+
+/// The newest release, asking the version API at most once per [`CACHE_TTL`]. A fresh answer for `api` in
+/// `cache` (or kept in memory by this run) is used; otherwise the API is asked and its answer is stored. A
+/// cache that cannot be stored is reported to `ctl` and costs one more API call next time.
+pub fn latest_version_cached(
+    api: &str,
+    cache: Option<&Path>,
+    ctl: &Control,
+) -> Result<Latest, String> {
+    let now = now_secs();
+    if let Some(latest) = cache.and_then(|c| cached_version(c, api, now)) {
+        return Ok(latest);
+    }
+    if let Some((_, _, latest)) = memo()
+        .as_ref()
+        .filter(|(a, checked, _)| a == api && is_fresh(*checked, now))
+    {
+        return Ok(latest.clone());
+    }
+    let latest = latest_version(api)?;
+    *memo() = Some((api.to_string(), now, latest.clone()));
+    if let Some(cache) = cache
+        && let Err(e) = store_version(cache, api, now, &latest)
+    {
+        ctl.say(|| {
+            format!(
+                "cannot keep the HVSC version in {}: {e} (the version API will be asked again next time)",
+                cache.display()
+            )
+        });
+    }
+    Ok(latest)
 }
 
 /// The folder next to `root` that holds work in progress, named after `root` and `suffix`.
@@ -201,8 +318,13 @@ fn entry_path(name: &str) -> Result<Option<PathBuf>, String> {
 }
 
 /// Compares the folder with the newest release without downloading it.
-pub fn check(root: &Path, mirror: &str) -> Result<SyncSummary, String> {
-    let latest = latest_version(mirror)?;
+pub fn check(
+    root: &Path,
+    api: &str,
+    cache: Option<&Path>,
+    ctl: &Control,
+) -> Result<SyncSummary, String> {
+    let latest = latest_version_cached(api, cache, ctl)?.version;
     let previous = local_version(root);
     Ok(SyncSummary {
         latest,
@@ -215,7 +337,7 @@ pub fn check(root: &Path, mirror: &str) -> Result<SyncSummary, String> {
 /// What [`sync_hvsc`] would do, found without downloading anything but the release listing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
-    /// The newest release on the mirror.
+    /// The newest release, as the version API names it.
     pub latest: u32,
     /// The release the folder is at, if it could be told.
     pub previous: Option<u32>,
@@ -224,8 +346,8 @@ pub struct Plan {
 }
 
 /// Works out what [`sync_hvsc`] would do for the folder at `root`. Fails when the folder can't be replaced.
-pub fn plan(root: &Path, mirror: &str) -> Result<Plan, String> {
-    let latest = latest_version(mirror)?;
+pub fn plan(root: &Path, api: &str, cache: Option<&Path>, ctl: &Control) -> Result<Plan, String> {
+    let latest = latest_version_cached(api, cache, ctl)?.version;
     let previous = local_version(root);
     replaceable(root)?;
     let updated = behind(previous, latest);
@@ -236,11 +358,19 @@ pub fn plan(root: &Path, mirror: &str) -> Result<Plan, String> {
     })
 }
 
-/// Makes the HVSC at `root` the newest release by downloading and unpacking the full archive. The folder is
+/// Makes the HVSC at `root` the newest release by downloading and unpacking the full archive, from the location the
+/// version API names or from `mirror`. The folder is
 /// replaced only when the new collection is complete and verified. Progress is reported to `ctl` as `(done, total)`.
-pub fn sync_hvsc(root: &Path, mirror: &str, ctl: &Control) -> Result<SyncSummary, String> {
+pub fn sync_hvsc(
+    root: &Path,
+    api: &str,
+    cache: Option<&Path>,
+    mirror: Option<&str>,
+    ctl: &Control,
+) -> Result<SyncSummary, String> {
     recover(root, &sibling(root, ".sidfind-old"))?;
-    let latest = latest_version(mirror)?;
+    let release = latest_version_cached(api, cache, ctl)?;
+    let latest = release.version;
     let previous = local_version(root);
     if !behind(previous, latest) {
         ctl.say(|| format!("HVSC is already at release {latest} or newer"));
@@ -267,7 +397,9 @@ pub fn sync_hvsc(root: &Path, mirror: &str, ctl: &Control) -> Result<SyncSummary
         for dir in [&staging, &old] {
             let _ = fs::remove_dir_all(dir);
         }
-        let url = format!("{}{}", base(mirror), archive_name(latest));
+        let url = mirror.map_or(release.url, |m| {
+            format!("{}{}", base(m), archive_name(latest))
+        });
         ctl.say(|| format!("downloading {url}"));
         let size = download(&url, &archive, ctl)?;
         ctl.say(|| "unpacking...".into());
@@ -399,11 +531,23 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
-    fn newest_release_comes_from_the_listing() {
-        let html = r#"<a href="HVSC_9-all-of-them.7z">x</a> <a href="HVSC_85-all-of-them.7z">
-            <a href="HVSC_Update_90.7z"> <a href="HVSC_86-all-of-them.rar"> <a href="HVSC_84-all-of-them.7z">"#;
-        assert_eq!(parse_latest(html), Some(85));
-        assert_eq!(parse_latest("nothing here"), None);
+    fn newest_release_comes_from_the_version_api() {
+        let json = r#"{"version":85,"update":{"requiredVersion":84,"url":"x"},"complete":{"url":"https://m/HVSC_85-all-of-them.7z"}}"#;
+        let latest = parse_latest(json).unwrap();
+        assert_eq!(latest.version, 85);
+        assert_eq!(latest.url, "https://m/HVSC_85-all-of-them.7z");
+        assert_eq!(parse_latest(r#"{"requiredVersion":84}"#), None);
+        assert_eq!(
+            parse_latest(r#"{"version":"85","complete":{"url":"https://m/a.7z"}}"#),
+            None
+        );
+        // no archive location, or one that is not a web address
+        assert_eq!(parse_latest(r#"{"version":85}"#), None);
+        assert_eq!(
+            parse_latest(r#"{"version":85,"complete":{"url":"file:///etc/passwd"}}"#),
+            None
+        );
+        assert_eq!(parse_latest("<a href=\"HVSC_85-all-of-them.7z\">"), None);
     }
 
     #[test]
@@ -438,10 +582,11 @@ mod tests {
         }
     }
 
-    /// A one-file-per-call HTTP server on localhost, serving `(path, body)` pairs.
-    fn serve(routes: Vec<(String, Vec<u8>)>) -> String {
+    /// A one-file-per-call HTTP server on localhost, serving the `(path, body)` pairs that `routes` makes from the origin. Returns the origin.
+    fn serve(routes: impl FnOnce(&str) -> Vec<(String, Vec<u8>)>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/HVSC/", listener.local_addr().unwrap());
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let routes = routes(&url);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut line = String::new();
@@ -468,6 +613,10 @@ mod tests {
             }
         });
         url
+    }
+
+    fn cached(api: &str, cache: Option<&Path>, ctl: &Control) -> Result<u32, String> {
+        latest_version_cached(api, cache, ctl).map(|l| l.version)
     }
 
     fn temp(tag: &str) -> PathBuf {
@@ -501,23 +650,35 @@ mod tests {
         fs::read(out).unwrap()
     }
 
-    fn server(dir: &Path) -> String {
-        serve(vec![
-            (
-                "/HVSC/".into(),
-                b"<a href=\"HVSC_2-all-of-them.7z\">".to_vec(),
-            ),
-            ("/HVSC/HVSC_2-all-of-them.7z".into(), archive(dir)),
-        ])
+    /// A server that names release 2 in its version API (its archive at `/HVSC/`) and serves `archive`.
+    /// Returns the version API URL and the cache file.
+    fn server_with(dir: &Path, archive: Vec<u8>) -> (String, PathBuf) {
+        let origin = serve(|origin| {
+            let body = format!(
+                r#"{{"version":2,"complete":{{"url":"{origin}/HVSC/HVSC_2-all-of-them.7z"}}}}"#
+            );
+            vec![
+                ("/api/v2/version/".into(), body.into_bytes()),
+                ("/HVSC/HVSC_2-all-of-them.7z".into(), archive),
+            ]
+        });
+        (
+            format!("{origin}/api/v2/version/"),
+            dir.join("version.json"),
+        )
+    }
+
+    fn server(dir: &Path) -> (String, PathBuf) {
+        server_with(dir, archive(dir))
     }
 
     #[test]
     fn syncs_a_missing_and_an_old_collection_and_then_does_nothing() {
         let dir = temp("flow");
-        let mirror = server(&dir);
+        let (api, cache) = server(&dir);
         let root = dir.join("hvsc");
 
-        let first = sync_hvsc(&root, &mirror, &Control::default()).unwrap();
+        let first = sync_hvsc(&root, &api, Some(&cache), None, &Control::default()).unwrap();
         assert_eq!(
             (first.latest, first.previous, first.updated, first.files),
             (2, None, true, 3)
@@ -525,13 +686,13 @@ mod tests {
         assert!(root.join("MUSICIANS/A/one.sid").is_file());
         assert_eq!(local_version(&root), Some(2));
 
-        let again = sync_hvsc(&root, &mirror, &Control::default()).unwrap();
+        let again = sync_hvsc(&root, &api, Some(&cache), None, &Control::default()).unwrap();
         assert!(!again.updated);
 
         // an older collection is replaced, files that are gone from HVSC disappear
         fs::write(root.join("DOCUMENTS/hv_sids.txt"), "Release 1\n").unwrap();
         fs::write(root.join("MUSICIANS/A/removed.sid"), b"x").unwrap();
-        let update = sync_hvsc(&root, &mirror, &Control::default()).unwrap();
+        let update = sync_hvsc(&root, &api, Some(&cache), None, &Control::default()).unwrap();
         assert_eq!((update.previous, update.updated), (Some(1), true));
         assert!(!root.join("MUSICIANS/A/removed.sid").exists());
 
@@ -544,22 +705,26 @@ mod tests {
             names.iter().all(|n| !n.contains("sidfind-")),
             "leftovers: {names:?}"
         );
-        assert!(!check(&root, &mirror).unwrap().updated);
+        assert!(
+            !check(&root, &api, Some(&cache), &Control::default())
+                .unwrap()
+                .updated
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn plan_says_what_a_sync_would_do() {
         let dir = temp("plan");
-        let mirror = server(&dir);
+        let (api, cache) = server(&dir);
         let root = dir.join("hvsc");
-        let before = plan(&root, &mirror).unwrap();
+        let before = plan(&root, &api, Some(&cache), &Control::default()).unwrap();
         assert_eq!(
             (before.latest, before.previous, before.updated),
             (2, None, true)
         );
-        sync_hvsc(&root, &mirror, &Control::default()).unwrap();
-        let after = plan(&root, &mirror).unwrap();
+        sync_hvsc(&root, &api, Some(&cache), None, &Control::default()).unwrap();
+        let after = plan(&root, &api, Some(&cache), &Control::default()).unwrap();
         assert_eq!((after.previous, after.updated), (Some(2), false));
         let _ = fs::remove_dir_all(dir);
     }
@@ -567,12 +732,12 @@ mod tests {
     #[test]
     fn refuses_to_replace_a_folder_that_is_not_hvsc() {
         let dir = temp("foreign");
-        let mirror = server(&dir);
+        let (api, cache) = server(&dir);
         let root = dir.join("documents");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("thesis.txt"), b"precious").unwrap();
         assert!(
-            sync_hvsc(&root, &mirror, &Control::default())
+            sync_hvsc(&root, &api, Some(&cache), None, &Control::default())
                 .unwrap_err()
                 .contains("does not look like HVSC")
         );
@@ -583,7 +748,7 @@ mod tests {
     #[test]
     fn a_cancelled_sync_keeps_the_old_collection() {
         let dir = temp("cancel");
-        let mirror = server(&dir);
+        let (api, cache) = server(&dir);
         let root = dir.join("hvsc");
         fs::create_dir_all(root.join("DEMOS")).unwrap();
         fs::write(root.join("DEMOS/keep.sid"), b"x").unwrap();
@@ -592,10 +757,111 @@ mod tests {
             cancel: Some(&cancel),
             ..Control::default()
         };
-        assert_eq!(sync_hvsc(&root, &mirror, &ctl).unwrap_err(), CANCELLED);
+        assert_eq!(
+            sync_hvsc(&root, &api, Some(&cache), None, &ctl).unwrap_err(),
+            CANCELLED
+        );
         assert!(root.join("DEMOS/keep.sid").exists());
         cancel.store(false, Ordering::Relaxed);
-        assert!(sync_hvsc(&root, &mirror, &ctl).is_ok());
+        assert!(sync_hvsc(&root, &api, Some(&cache), None, &ctl).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_version_answer_is_cached_for_a_day_per_api() {
+        let dir = temp("cache");
+        let (api, cache) = server(&dir);
+        let now = now_secs();
+        let write = |api: &str, checked: u64, version: u32| {
+            *memo() = None;
+            fs::write(
+                &cache,
+                serde_json::json!({"api": api, "checked": checked, "version": version, "url": "http://x/a.7z"})
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        let stored = |cache: &Path| -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(cache).unwrap()).unwrap()
+        };
+
+        // nothing cached yet: the API is asked (it names 2) and the answer is stored
+        assert_eq!(cached(&api, Some(&cache), &Control::default()), Ok(2));
+        assert_eq!(stored(&cache)["version"], 2);
+
+        // a fresh answer is used without asking the API
+        write(&api, now - 60, 7);
+        assert_eq!(cached(&api, Some(&cache), &Control::default()), Ok(7));
+
+        // an answer older than the TTL is asked again and replaced
+        write(&api, now - CACHE_TTL.as_secs(), 7);
+        assert_eq!(cached(&api, Some(&cache), &Control::default()), Ok(2));
+        assert_eq!(stored(&cache)["version"], 2);
+
+        // an answer for another API is not used
+        write("http://elsewhere/api/v2/version/", now, 7);
+        assert_eq!(cached(&api, Some(&cache), &Control::default()), Ok(2));
+
+        // an answer dated in the future (the clock was set back) is not trusted
+        write(&api, now + 3600, 7);
+        assert_eq!(cached(&api, Some(&cache), &Control::default()), Ok(2));
+
+        // a damaged cache file is ignored
+        fs::write(&cache, "{not json").unwrap();
+        assert_eq!(cached(&api, Some(&cache), &Control::default()), Ok(2));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cache_that_cannot_be_written_is_reported_and_the_answer_kept_in_memory() {
+        let dir = temp("nocache");
+        let (api, _) = server(&dir);
+        // the cache folder would have to be inside a file
+        fs::write(dir.join("blocker"), b"x").unwrap();
+        let cache = dir.join("blocker/version.json");
+        let notes = Mutex::new(Vec::new());
+        let notice = |m: &str| notes.lock().unwrap().push(m.to_string());
+        let ctl = Control {
+            notice: Some(&notice),
+            ..Control::default()
+        };
+        assert_eq!(cached(&api, Some(&cache), &ctl), Ok(2));
+        let notes = notes.into_inner().unwrap();
+        assert!(
+            notes.len() == 1 && notes[0].contains("cannot keep"),
+            "{notes:?}"
+        );
+
+        // the memory answers while it is fresh, without asking the (here unreachable) API
+        let dead = "http://127.0.0.1:1/api/v2/version/";
+        let nine = Latest {
+            version: 9,
+            url: "http://x/a.7z".into(),
+        };
+        *memo() = Some((dead.into(), now_secs(), nine));
+        assert_eq!(cached(dead, None, &Control::default()), Ok(9));
+        *memo() = None;
+        assert!(cached(dead, None, &Control::default()).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn storing_the_answer_leaves_no_temporary_file() {
+        let dir = temp("atomic");
+        let cache = dir.join("sub/version.json");
+        let release = |version| Latest {
+            version,
+            url: "http://x/a.7z".into(),
+        };
+        store_version(&cache, "api", 5, &release(3)).unwrap();
+        store_version(&cache, "api", 6, &release(4)).unwrap();
+        let names: Vec<_> = fs::read_dir(dir.join("sub"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, ["version.json"]);
+        assert_eq!(cached_version(&cache, "api", 7), Some(release(4)));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -608,17 +874,53 @@ mod tests {
     }
 
     #[test]
+    fn a_mirror_replaces_the_archive_location_of_the_api() {
+        let dir = temp("override");
+        let archive = archive(&dir);
+        let origin = serve(|origin| {
+            // the API points at an archive that does not exist; only the mirror has it
+            let body = format!(
+                r#"{{"version":2,"complete":{{"url":"{origin}/gone/HVSC_2-all-of-them.7z"}}}}"#
+            );
+            vec![
+                ("/api/v2/version/".into(), body.into_bytes()),
+                ("/mine/HVSC_2-all-of-them.7z".into(), archive),
+            ]
+        });
+        let api = format!("{origin}/api/v2/version/");
+        let cache = dir.join("version.json");
+        let root = dir.join("hvsc");
+        let error = sync_hvsc(&root, &api, Some(&cache), None, &Control::default()).unwrap_err();
+        assert!(error.contains("gone"), "{error}");
+        assert!(!root.exists());
+        let mirror = format!("{origin}/mine");
+        let ok = sync_hvsc(
+            &root,
+            &api,
+            Some(&cache),
+            Some(&mirror),
+            &Control::default(),
+        );
+        assert_eq!(ok.unwrap().latest, 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_folder_newer_than_the_mirror_is_left_alone() {
         let dir = temp("newer");
-        let mirror = server(&dir);
+        let (api, cache) = server(&dir);
         let root = dir.join("hvsc");
         fs::create_dir_all(root.join("DOCUMENTS")).unwrap();
         fs::write(root.join("DOCUMENTS/hv_sids.txt"), "Release 9\n").unwrap();
         fs::create_dir_all(root.join("DEMOS")).unwrap();
-        let summary = sync_hvsc(&root, &mirror, &Control::default()).unwrap();
+        let summary = sync_hvsc(&root, &api, Some(&cache), None, &Control::default()).unwrap();
         assert!(!summary.updated);
         assert_eq!(local_version(&root), Some(9));
-        assert!(!plan(&root, &mirror).unwrap().updated);
+        assert!(
+            !plan(&root, &api, Some(&cache), &Control::default())
+                .unwrap()
+                .updated
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -651,7 +953,7 @@ mod tests {
     #[test]
     fn an_interrupted_swap_is_recovered_not_deleted() {
         let dir = temp("recover");
-        let mirror = server(&dir);
+        let (api, cache) = server(&dir);
         let root = dir.join("hvsc");
         // a crash between the two renames: the collection only exists as `.sidfind-old`
         let old = sibling(&root, ".sidfind-old");
@@ -660,7 +962,7 @@ mod tests {
         fs::create_dir_all(old.join("DOCUMENTS")).unwrap();
         fs::write(old.join("DOCUMENTS/hv_sids.txt"), "Release 99\n").unwrap();
         // newer than the mirror, so the sync itself changes nothing
-        let summary = sync_hvsc(&root, &mirror, &Control::default()).unwrap();
+        let summary = sync_hvsc(&root, &api, Some(&cache), None, &Control::default()).unwrap();
         assert!(!summary.updated);
         assert!(root.join("DEMOS/keep.sid").exists());
         assert!(!old.exists());
@@ -670,20 +972,11 @@ mod tests {
     #[test]
     fn a_download_that_fails_verification_keeps_the_old_collection() {
         let dir = temp("verify");
-        let mirror = serve(vec![
-            (
-                "/HVSC/".into(),
-                b"<a href=\"HVSC_2-all-of-them.7z\">".to_vec(),
-            ),
-            (
-                "/HVSC/HVSC_2-all-of-them.7z".into(),
-                archive_with(&dir, b"XXXX"),
-            ),
-        ]);
+        let (api, cache) = server_with(&dir, archive_with(&dir, b"XXXX"));
         let root = dir.join("hvsc");
         fs::create_dir_all(root.join("DEMOS")).unwrap();
         fs::write(root.join("DEMOS/keep.sid"), b"x").unwrap();
-        let error = sync_hvsc(&root, &mirror, &Control::default()).unwrap_err();
+        let error = sync_hvsc(&root, &api, Some(&cache), None, &Control::default()).unwrap_err();
         assert!(error.contains("verification failed"), "{error}");
         assert!(root.join("DEMOS/keep.sid").exists());
         let names: Vec<_> = fs::read_dir(&dir)

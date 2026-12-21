@@ -134,7 +134,7 @@ sidfind --sync --check --hvsc ~/C64Music  # only compare the local and the lates
 SidFind downloads the full `HVSC_<n>-all-of-them.7z` archive (7z, smaller than the RAR one, and it unpacks the same way on
 every platform), checks every SID file against the release's own `Songlengths.md5` and then replaces the folder. A failed
 or cancelled update leaves the old folder untouched. The folder must be empty, missing or already an HVSC. The archives
-come from the mirror <https://hvsc.brona.dk/HVSC/> (override with `--mirror <URL>` or `SIDFIND_HVSC_MIRROR`). Rebuild
+come from the location the HVSC version API <https://hvsc.de/api/v2/version/> names, together with the latest release number (asked at most once a day; the answer is kept in your cache folder, `~/Library/Caches/sidfind` on macOS, `~/.cache/sidfind` on Linux, `%LOCALAPPDATA%\sidfind` on Windows, or only in memory while the program runs when there is none; `--force-check` asks again now). Download `HVSC_<n>-all-of-them.7z` from another folder with `--mirror <URL>` or `SIDFIND_HVSC_MIRROR`. Rebuild
 your index afterwards.
 
 The check detects a corrupt or incomplete download. It cannot detect a mirror that serves a consistent but forged
@@ -169,7 +169,8 @@ command line always overrides the environment.
 | `--build-index <FILE>` | | Build an index from `--hvsc` and exit |
 | `--sync` | | Download the latest HVSC into `--hvsc`, or update it there (see [Updating HVSC](#updating-hvsc)) |
 | `--check` | | With `--sync`: only compare the local and the latest release |
-| `--mirror <URL>` | `$SIDFIND_HVSC_MIRROR` | With `--sync`: where the archives are |
+| `--force-check` | | With `--sync`: ask the HVSC version API now, instead of using the answer kept from the last 24 hours |
+| `--mirror <URL>` | `$SIDFIND_HVSC_MIRROR` | With `--sync`: download the archive from this folder instead of the one the version API names |
 | `--sampling <N>` | 40 | With `--build-index`: how sparse the sample is (smaller = bigger and more accurate) |
 | `--cycles <N>` | 50000000 | CPU cycles to emulate so a packed PRG can unpack itself (about 50 s of C64 time). `0` skips emulation and matches the file as it is. Not used for snapshots. |
 | `--window <N>` | 12 | Match window in bytes. Smaller finds more modified tunes, with more false positives. An index keeps the value it was built with. |
@@ -233,6 +234,14 @@ RAM of a machine that has run, so the demo is unpacked. That RAM is used as it i
   less than from the PRG, e.g. 89% instead of 100%) and the KERNAL's and the screen's memory.
 
 ## Changelog
+
+### 0.3.1 (2026-12-21)
+
+- HVSC updates now ask the HVSC version API (<https://hvsc.de/api/v2/version/>) for the latest release and the
+  location of its archive, instead of reading the mirror's directory listing. `--mirror` / `SIDFIND_HVSC_MIRROR` still
+  override the download location.
+- The answer is kept in the user's cache folder for 24 hours (and in memory while the program runs), so the API is
+  asked at most once a day. A cache that cannot be written is reported. New `--force-check` asks the API again now.
 
 ### 0.3.0 (2026-12-21)
 
