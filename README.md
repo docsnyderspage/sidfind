@@ -234,7 +234,7 @@ RAM of a machine that has run, so the demo is unpacked. That RAM is used as it i
 
 ## Changelog
 
-### Unreleased
+### 0.3.0 (2026-12-21)
 
 - New: update HVSC from within SidFind (`--sync`, and **Update HVSC** in the app's Settings).
 
